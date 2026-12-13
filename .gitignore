@@ -1,0 +1,63 @@
+# 运行时数据：插件默认写到 data/；如果 dataDir 指向仓库根目录，也会出现下列文件
+data/
+/projects/
+/backups/
+/sessions/
+/removed/
+/index.json
+/links.json
+/operations.ndjson
+/undo-stack.json
+*.ndjson
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+.eggs/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# 依赖与构建产物
+node_modules/
+/dist/
+/build/
+*.tsbuildinfo
+
+# 密钥与环境变量
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+secrets.*
+credentials.*
+
+# 编辑器与系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*~
+
+# 日志与临时文件
+*.log
+*.tmp
+*.temp
+*.bak

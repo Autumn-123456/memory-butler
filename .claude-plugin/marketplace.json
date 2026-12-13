@@ -1,0 +1,13 @@
+{
+  "name": "memory-butler-local",
+  "description": "记忆管家的本地插件市场",
+  "owner": {
+    "name": "Autumn"
+  },
+  "plugins": [
+    {
+      "name": "memory-butler",
+      "source": "./"
+    }
+  ]
+}

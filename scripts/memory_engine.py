@@ -1,0 +1,5904 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""记忆管家 · 记忆引擎
+
+把 Claude Code 的 transcript(JSONL) 解析成按项目归档的记忆档案。
+
+用法（在项目根目录执行）：
+    python scripts\\memory_engine.py backup
+    python scripts\\memory_engine.py migrate --project 示例项目 --dry-run
+    python scripts\\memory_engine.py migrate --project 示例项目
+    python scripts\\memory_engine.py capture --session <会话 id>
+    python scripts\\memory_engine.py list
+    python scripts\\memory_engine.py show 示例项目
+
+约束：
+- 只读 transcript，不改 ~/.claude 下的任何文件。
+- 只新增 projects/、backups/、config.json、index.json；不修改历史数据目录。
+- 不联网、不调用模型、无第三方依赖。
+- 写入前脱敏，所有文本有长度上限。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+VERSION = 2
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_SKIP = 2
+DEFAULT_DATA_DIR = Path(
+    os.environ.get(
+        "CLAUDE_PLUGIN_DATA",
+        str(Path.home() / ".claude" / "memory-butler"),
+    )
+)
+DATA_DIR = Path(os.environ.get("MEMORY_BUTLER_DATA_DIR", str(DEFAULT_DATA_DIR)))
+CLAUDE_PROJECTS = Path(
+    os.environ.get("CLAUDE_PROJECTS_DIR", str(Path.home() / ".claude" / "projects"))
+)
+if not os.environ.get("CLAUDE_PROJECTS_DIR"):
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        CLAUDE_PROJECTS = Path(config_dir) / "projects"
+
+MAX_HUMAN_TURNS = 300
+MAX_HUMAN_CHARS = 500
+MAX_ASSISTANT_CHARS = 1200
+MAX_SECTION_CHARS = 8000
+MAX_DECISIONS = 12
+MAX_FILES = 30
+MAX_BULLETS = 15
+MAX_QUESTIONS_PER_SESSION = 20
+MAX_HANDOFF_CHARS = 4000
+MAX_UNDO_ITEMS = 50
+MAX_HISTORY_BYTES = 512 * 1024
+MAX_MANUAL_CHARS = 20_000
+
+DEFAULT_MANUAL = (
+    "（在这里补充你希望长期保留的说明：项目背景、你的偏好、不能动的东西。\n"
+    "重新生成档案时，这一段会原样保留。）"
+)
+
+DEFAULT_CONFIG = {
+    "version": VERSION,
+    "mergeRules": [],
+}
+
+SECRET_PATTERNS = [
+    (re.compile(r"(?<![A-Za-z0-9])(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}"), "[REDACTED]"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED]"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "[REDACTED]"),
+    (re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{12,}"), "Bearer [REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|password|passwd|secret)"
+            r"\b\s*[:=]\s*['\"]?[A-Za-z0-9_\-./+=]{8,}['\"]?"
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (
+        # DB_PASSWORD=..., OPENAI_API_KEY=..., ANTHROPIC_AUTH_TOKEN=...
+        re.compile(
+            r"(?i)\b([A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY))"
+            r"\b\s*[:=]\s*['\"]?[^\s'\",;]{4,}['\"]?"
+        ),
+        r"\1=[REDACTED]",
+    ),
+    (
+        # 中文键名：密码：xxx、令牌=xxx
+        re.compile(r"(密码|口令|密钥|秘钥|令牌)\s*[:：=]\s*[^\s，。；;]{4,}"),
+        r"\1=[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            re.S,
+        ),
+        "[REDACTED]",
+    ),
+]
+
+# Compact summaries often carry the harness's own resume instructions. They are
+# meant for the model that wrote the summary, not for the next project session.
+SUMMARY_NOISE_PATTERNS = [
+    re.compile(r"^\s*If you need specific details from before compaction.*$", re.I),
+    re.compile(r"^\s*Continue the conversation from where it left off.*$", re.I),
+    re.compile(r"^\s*Resume directly\b.*$", re.I),
+    re.compile(
+        r"^\s*Pick up the last task as if the break never happened\.?\s*$", re.I
+    ),
+    re.compile(
+        r"^\s*This session is being continued from a previous conversation.*$", re.I
+    ),
+    re.compile(r"^\s*Immediately before (?:this summary|the summary request)\b.*$", re.I),
+    re.compile(r"^\s*The last tool result was\b.*$", re.I),
+    re.compile(r"^\s*The last assistant text before\b.*$", re.I),
+    re.compile(r"^\s*No response requested\.?\s*$", re.I),
+]
+TRANSCRIPT_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|/)[^\s`'\"]*?[\\/]\.claude[\\/]projects[\\/][^\s`'\"]*?\.jsonl",
+    re.I,
+)
+
+SECTION_NAMES = {
+    "1": "Primary Request and Intent",
+    "2": "Key Technical Concepts",
+    "3": "Files and Code Sections",
+    "4": "Errors and fixes",
+    "5": "Problem Solving",
+    "6": "All user messages",
+    "7": "Pending Tasks",
+    "8": "Current Work",
+    "9": "Optional Next Step",
+}
+
+HEADING_RE = re.compile(
+    r"^\s{0,3}(\d{1,2})\.\s+(?:\*\*)?([A-Za-z][^*:]{2,80}?)(?:\*\*)?\s*:?\s*$"
+)
+MANUAL_RE = re.compile(r"<!-- MANUAL:BEGIN -->(.*?)<!-- MANUAL:END -->", re.S)
+
+INTERESTING = (
+    '"type":"assistant"',
+    '"type": "assistant"',
+    '"type":"user"',
+    '"type": "user"',
+    '"type":"custom-title"',
+    '"type": "custom-title"',
+    '"ai-title"',
+    '"agent-name"',
+)
+
+
+# ---------------------------------------------------------------- utilities
+
+
+def redact(text: str) -> str:
+    if not text:
+        return ""
+    for pattern, repl in SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def strip_summary_noise(text: str) -> str:
+    """Drop resume instructions and transcript pointers from compact summaries."""
+    lines: list[str] = []
+    for line in (text or "").splitlines():
+        if any(pattern.match(line) for pattern in SUMMARY_NOISE_PATTERNS):
+            continue
+        line = TRANSCRIPT_PATH_RE.sub("[transcript 路径已省略]", line)
+        if line.strip():
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def normalize_file_path(path: str) -> str:
+    """One key per file on Windows: backslashes and a lower-case drive letter."""
+    result = str(path or "").strip().replace("/", "\\")
+    if re.match(r"^[A-Za-z]:", result):
+        result = result[0].lower() + result[1:]
+    return result
+
+
+def ensure_group_ids(groups: list[dict], project_name: str) -> list[dict]:
+    """Repair old groups with no id/name so matching and state stay stable."""
+    cleaned: list[dict] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        item = dict(group)
+        if not str(item.get("id") or "").strip():
+            item["id"] = uuid.uuid4().hex
+        if not str(item.get("name") or "").strip():
+            item["name"] = project_name
+        cleaned.append(item)
+    return cleaned
+
+
+def short(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
+def clean_bullet(line: str) -> str:
+    line = line.strip()
+    line = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", line)
+    line = re.sub(r"^\[[ xX]\]\s*", "", line)
+    return redact(line.strip())
+
+
+def parse_bullets(text: str, limit: int = MAX_BULLETS) -> list[str]:
+    """取顶层列表项（缩进 <= 3 空格）；压缩摘要里的嵌套项通常缩进 5+。"""
+    items: list[str] = []
+    for line in (text or "").splitlines():
+        if not line.strip():
+            continue
+        if not re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if indent > 3:
+            continue
+        item = clean_bullet(line)
+        if item:
+            items.append(item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def tidy_block(text: str, limit: int) -> str:
+    text = strip_summary_noise((text or "").strip())
+    text = redact(text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return short(text, limit)
+
+
+def fmt_time(value: str, with_time: bool = True) -> str:
+    if not value:
+        return "未知时间"
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d")
+    except Exception:
+        head = str(value)[:16].replace("T", " ")
+        return head or "未知时间"
+
+
+def fmt_date(value: str) -> str:
+    return fmt_time(value, with_time=False)
+
+
+def human_count(session: dict) -> int:
+    value = session.get("human_turns")
+    if isinstance(value, list):
+        return len(value)
+    if isinstance(value, int):
+        return value
+    return int((session.get("counts") or {}).get("human", 0) or 0)
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def load_json(path: Path, default=None):
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: Path, data) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def safe_name(name: str) -> str:
+    name = re.sub(r'[<>:"/\\|?*]', "_", name or "").strip(" .")
+    return name or "未命名项目"
+
+
+WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def validate_project_name(name: str) -> tuple[str, str]:
+    """Return a cleaned project name, or a human-readable refusal."""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return "", "项目名不能为空。"
+    if len(cleaned) > 80:
+        return "", "项目名太长（最多 80 个字符）。"
+    if cleaned.split(".")[0].strip().upper() in WINDOWS_RESERVED_NAMES:
+        return "", f"「{cleaned}」是 Windows 保留名，不能用作项目名。"
+    if safe_name(cleaned) == "未命名项目":
+        return "", "项目名无效：去掉路径符号后为空。"
+    return cleaned, ""
+
+
+def norm_name(value) -> str:
+    """Comparison key for project names: no whitespace, case-insensitive."""
+    return re.sub(r"\s+", "", str(value or "")).lower()
+
+
+def clean_alias(value) -> str:
+    """Display form of an alias: Unicode whitespace collapsed to one space."""
+    return " ".join(str(value or "").split())
+
+
+def project_group_names(doc: dict) -> list[str]:
+    """Group names are routing labels, not stored aliases.
+
+    Keeping them out of `project.json.aliases` means removing an alias cannot
+    be undone by the next capture/rebuild, while exact lookup can still resolve
+    a group name through find_project_matches.
+    """
+    name = norm_name(doc.get("name"))
+    names: list[str] = []
+    for group in doc.get("groups") or []:
+        if not isinstance(group, dict):
+            continue
+        label = clean_alias(group.get("name"))
+        if label and norm_name(label) != name:
+            names.append(label)
+    return names
+
+
+def is_archived(doc: dict) -> bool:
+    return bool(doc.get("archived"))
+
+
+def project_is_hidden(doc: dict) -> bool:
+    """Private and archived projects are both absent from index.json."""
+    return bool(doc.get("private")) or is_archived(doc)
+
+
+def move_project_dir(src: Path, dst: Path) -> None:
+    """Rename a project folder, allowing a case-only change on Windows."""
+    if str(src) == str(dst):
+        return
+    if os.path.normcase(str(src)) == os.path.normcase(str(dst)):
+        os.rename(str(src), str(dst))
+        return
+    if os.path.lexists(str(dst)):
+        raise FileExistsError(f"目标目录已存在：{dst}")
+    os.rename(str(src), str(dst))
+
+
+def extract_text(content) -> str:
+    """从 message.content 里取纯文本，忽略 thinking/tool_use/tool_result。"""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            text = block.get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "\n".join(p for p in parts if p).strip()
+
+
+def clean_answer(raw: str) -> str:
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    body = re.sub(
+        r"^(?:The user answered:|Your questions have been answered:"
+        r"|User has answered your questions:)\s*",
+        "",
+        raw,
+    )
+    body = re.split(
+        r"\.\s*(?:Read the answers carefully|You can now continue)", body, maxsplit=1
+    )[0]
+    pairs = re.findall(r'"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"', body)
+    if pairs:
+        answers = [answer.strip() for _, answer in pairs if answer.strip()]
+        return redact("；".join(answers))
+    match = re.search(r'="(.*?)"', body, re.S)
+    if match:
+        return redact(match.group(1).strip())
+    return redact(body.strip().strip('"'))
+
+
+# ---------------------------------------------------------------- transcript
+
+
+def parse_compact(text: str) -> dict:
+    """把压缩摘要拆成 9 段。返回 {raw_len, sections: {num: {title, text}}}。"""
+    sections: dict[str, dict] = {}
+    current: str | None = None
+    buffer: list[str] = []
+
+    def flush():
+        if current is not None:
+            sections[current] = {
+                "title": SECTION_NAMES.get(current, current),
+                "text": tidy_block(
+                    strip_summary_noise("\n".join(buffer)), MAX_SECTION_CHARS
+                ),
+            }
+
+    for line in (text or "").splitlines():
+        match = HEADING_RE.match(line)
+        num = match.group(1) if match else ""
+        if match and 1 <= int(num) <= 9:
+            flush()
+            current = num
+            buffer = []
+        elif current is not None:
+            buffer.append(line)
+    flush()
+    return {"raw_len": len(text or ""), "sections": sections}
+
+
+def section_text(compact: dict | None, num: str) -> str:
+    if not compact:
+        return ""
+    item = (compact.get("sections") or {}).get(num) or {}
+    return item.get("text", "") if isinstance(item, dict) else ""
+
+
+def _interesting(line: str) -> bool:
+    return any(key in line for key in INTERESTING)
+
+
+def parse_transcript(path: Path) -> dict:
+    """读取一个 transcript JSONL，抽取记忆需要的字段。"""
+    result = {
+        "transcript": str(path),
+        "session_id": path.stem,
+        "title": "",
+        "custom_title": "",
+        "ai_title": "",
+        "agent_name": "",
+        "cwd": "",
+        "git_branch": "",
+        "first_at": "",
+        "last_at": "",
+        "human_turns": [],
+        "last_assistant": "",
+        "files": {},
+        "bash_count": 0,
+        "bash_samples": [],
+        "asks": [],
+        "todos": [],
+        "compact": None,
+        "counts": {
+            "assistant": 0,
+            "user": 0,
+            "human": 0,
+            "compacts": 0,
+            "tool_use": {},
+        },
+    }
+    ask_by_id: dict[str, dict] = {}
+    last_assistant = ""
+
+    try:
+        fh = path.open("r", encoding="utf-8", errors="replace")
+    except OSError:
+        return result
+
+    with fh:
+        for line in fh:
+            if not line.strip() or not _interesting(line):
+                continue
+            try:
+                entry = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(entry, dict):
+                continue
+
+            kind = entry.get("type")
+            stamp = entry.get("timestamp") or ""
+            if stamp:
+                if not result["first_at"]:
+                    result["first_at"] = stamp
+                result["last_at"] = stamp
+
+            cwd = entry.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                result["cwd"] = cwd
+            branch = entry.get("gitBranch")
+            if isinstance(branch, str) and branch:
+                result["git_branch"] = branch
+
+            if kind == "custom-title":
+                value = entry.get("customTitle")
+                if isinstance(value, str) and value.strip():
+                    result["custom_title"] = redact(value.strip())
+                continue
+            if kind == "ai-title":
+                value = entry.get("aiTitle")
+                if isinstance(value, str) and value.strip():
+                    result["ai_title"] = redact(value.strip())
+                continue
+            if kind == "agent-name":
+                value = entry.get("agentName")
+                if isinstance(value, str) and value.strip():
+                    result["agent_name"] = redact(value.strip())
+                continue
+
+            message = entry.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+
+            if kind == "user":
+                result["counts"]["user"] += 1
+                if entry.get("isCompactSummary"):
+                    result["counts"]["compacts"] += 1
+                    text = extract_text(content)
+                    if text:
+                        result["compact"] = parse_compact(text)
+                    continue
+                origin = entry.get("origin")
+                is_human = isinstance(origin, dict) and origin.get("kind") == "human"
+                if is_human and not entry.get("isMeta"):
+                    text = extract_text(content)
+                    text = redact(text)
+                    if text and not text.startswith("This session is being continued"):
+                        result["counts"]["human"] += 1
+                        if len(result["human_turns"]) < MAX_HUMAN_TURNS:
+                            result["human_turns"].append(
+                                {
+                                    "at": stamp,
+                                    "text": short(text, MAX_HUMAN_CHARS),
+                                }
+                            )
+                # 配对 AskUserQuestion 的答案
+                if isinstance(content, list):
+                    for block in content:
+                        if not isinstance(block, dict):
+                            continue
+                        if block.get("type") != "tool_result":
+                            continue
+                        ask = ask_by_id.get(str(block.get("tool_use_id") or ""))
+                        if not ask:
+                            continue
+                        answer = extract_text(block.get("content"))
+                        if answer:
+                            ask["answer_raw"] = redact(answer)
+                continue
+
+            if kind == "assistant":
+                result["counts"]["assistant"] += 1
+                text = extract_text(content)
+                if text:
+                    last_assistant = redact(text)
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_use":
+                        continue
+                    name = block.get("name") or ""
+                    if not isinstance(name, str):
+                        continue
+                    tool_counts = result["counts"]["tool_use"]
+                    tool_counts[name] = tool_counts.get(name, 0) + 1
+                    tool_input = block.get("input")
+                    if not isinstance(tool_input, dict):
+                        tool_input = {}
+
+                    if name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+                        file_path = tool_input.get("file_path") or tool_input.get(
+                            "notebook_path"
+                        )
+                        if isinstance(file_path, str) and file_path.strip():
+                            file_path = normalize_file_path(file_path)
+                            result["files"][file_path] = (
+                                result["files"].get(file_path, 0) + 1
+                            )
+                    elif name == "Bash":
+                        result["bash_count"] += 1
+                        description = tool_input.get("description")
+                        command = tool_input.get("command")
+                        if len(result["bash_samples"]) < 40:
+                            result["bash_samples"].append(
+                                {
+                                    "description": redact(
+                                        short(str(description or ""), 120)
+                                    ),
+                                    "command": redact(short(str(command or ""), 200)),
+                                }
+                            )
+                    elif name == "AskUserQuestion":
+                        questions = tool_input.get("questions")
+                        if isinstance(questions, list):
+                            q_texts = [
+                                redact(str(q.get("question") or "").strip())
+                                for q in questions
+                                if isinstance(q, dict) and q.get("question")
+                            ]
+                            if q_texts and len(ask_by_id) < MAX_QUESTIONS_PER_SESSION:
+                                ask = {
+                                    "id": str(block.get("id") or ""),
+                                    "at": stamp,
+                                    "questions": q_texts,
+                                    "answer_raw": "",
+                                }
+                                ask_by_id[ask["id"]] = ask
+                    elif name == "TodoWrite":
+                        todos = tool_input.get("todos")
+                        if isinstance(todos, list):
+                            parsed = []
+                            for todo in todos:
+                                if not isinstance(todo, dict):
+                                    continue
+                                item = str(todo.get("content") or "").strip()
+                                if not item:
+                                    continue
+                                parsed.append(
+                                    {
+                                        "content": redact(short(item, 200)),
+                                        "status": str(todo.get("status") or ""),
+                                    }
+                                )
+                            if parsed:
+                                result["todos"] = parsed
+
+    result["last_assistant"] = short(last_assistant, MAX_ASSISTANT_CHARS)
+    result["asks"] = list(ask_by_id.values())
+    result["files_top"] = sorted(
+        result["files"].items(), key=lambda kv: kv[1], reverse=True
+    )[:MAX_FILES]
+    result["title"] = (
+        result["custom_title"]
+        or result["agent_name"]
+        or result["ai_title"]
+        or (result["human_turns"][0]["text"] if result["human_turns"] else "")
+        or result["session_id"][:8]
+    )
+    return result
+
+
+# ---------------------------------------------------------------- project data
+
+
+def load_config() -> dict:
+    path = DATA_DIR / "config.json"
+    config = load_json(path)
+    if isinstance(config, dict):
+        return config
+    return json.loads(json.dumps(DEFAULT_CONFIG))
+
+
+def discover_groups() -> list[dict]:
+    groups_dir = DATA_DIR / "groups"
+    if not groups_dir.is_dir():
+        return []
+    groups: list[dict] = []
+    for group_dir in sorted(groups_dir.iterdir()):
+        if not group_dir.is_dir():
+            continue
+        meta = load_json(group_dir / "group.json") or {}
+        sessions_dir = group_dir / "sessions"
+        session_files = sorted(sessions_dir.glob("*.json")) if sessions_dir.is_dir() else []
+        groups.append(
+            {
+                "dir": group_dir,
+                "dir_name": group_dir.name,
+                "id": meta.get("id", ""),
+                "name": meta.get("name") or re.sub(r"-[0-9a-f]{8}$", "", group_dir.name),
+                "workspace": meta.get("workspace", ""),
+                "updated_at": meta.get("updated_at", ""),
+                "session_files": session_files,
+            }
+        )
+    return groups
+
+
+def project_name_for(group: dict, config: dict) -> str:
+    """Resolve a discovered group to its project.
+
+    `groupRules` matches the group folder name (unique, ending in an 8-hex
+    id) and wins over `mergeRules`, so two groups that share a display name
+    can stay in separate projects. `mergeRules` still merges by display name.
+    """
+    dir_name = str(group.get("dir_name") or "")
+    for rule in config.get("groupRules") or []:
+        if not isinstance(rule, dict):
+            continue
+        targets = rule.get("groups") or (
+            [rule.get("group")] if rule.get("group") else []
+        )
+        if any(dir_name == str(item) for item in targets if item):
+            return str(rule.get("project") or group["name"])
+    for rule in config.get("mergeRules") or []:
+        if not isinstance(rule, dict):
+            continue
+        if group["name"] in (rule.get("groups") or []):
+            return str(rule.get("project") or group["name"])
+    return group["name"]
+
+
+def find_transcript(session_id: str) -> Path | None:
+    if not CLAUDE_PROJECTS.is_dir():
+        return None
+    candidates = [
+        path
+        for path in CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl")
+        if path.is_file()
+    ]
+    if not candidates:
+        return None
+    # A resumed or copied session can leave the same id under two project
+    # folders; the freshest one is the live transcript.
+    try:
+        return max(candidates, key=lambda path: path.stat().st_mtime_ns)
+    except OSError:
+        return candidates[0]
+
+
+def build_sessions(groups: list[dict]) -> tuple[list[dict], list[str]]:
+    """按 session id 合并旧版数据里的会话，优先用 transcript 全量解析。"""
+    merged: dict[str, dict] = {}
+    project_groups: list[dict] = []
+    for group in groups:
+        project_groups.append(
+            {
+                "id": group["id"],
+                "name": group["name"],
+                "workspace": group["workspace"],
+                "dir": group["dir_name"],
+            }
+        )
+        for session_file in group["session_files"]:
+            meta = load_json(session_file) or {}
+            sid = meta.get("session_id") or session_file.stem
+            if sid not in merged:
+                merged[sid] = {
+                    "session_meta": meta,
+                    "groups": [],
+                    "workspace": group["workspace"],
+                }
+            merged[sid]["groups"].append(group["name"])
+            if not merged[sid]["workspace"]:
+                merged[sid]["workspace"] = group["workspace"]
+
+    sessions: list[dict] = []
+    for sid, item in merged.items():
+        transcript = find_transcript(sid)
+        if transcript:
+            record = parse_transcript(transcript)
+        else:
+            record = {
+                "transcript": "",
+                "session_id": sid,
+                "title": "",
+                "custom_title": "",
+                "ai_title": "",
+                "agent_name": "",
+                "cwd": item.get("workspace", ""),
+                "git_branch": "",
+                "first_at": "",
+                "last_at": "",
+                "human_turns": [],
+                "last_assistant": "",
+                "files": {},
+                "files_top": [],
+                "bash_count": 0,
+                "bash_samples": [],
+                "asks": [],
+                "todos": [],
+                "compact": None,
+                "counts": {"assistant": 0, "user": 0, "human": 0, "compacts": 0, "tool_use": {}},
+            }
+        meta = item["session_meta"]
+        record["missing_transcript"] = transcript is None
+        record["groups"] = item["groups"]
+        record["workspace"] = item.get("workspace", "")
+        record["status"] = meta.get("status", "")
+        record["last_event"] = meta.get("last_event", "")
+        record["group_updated_at"] = meta.get("updated_at", "")
+        record["group_title"] = meta.get("title", "")
+        record["group_last_user"] = redact(str(meta.get("last_user") or ""))
+        record["group_last_assistant"] = redact(str(meta.get("last_assistant") or ""))
+        if not record.get("title"):
+            record["title"] = (
+                record.get("group_title")
+                or short(record.get("group_last_user", ""), 60)
+                or sid[:8]
+            )
+        if not record.get("last_at"):
+            record["last_at"] = record.get("group_updated_at", "")
+        sessions.append(record)
+
+    sessions.sort(key=lambda s: s.get("last_at") or s.get("group_updated_at") or "", reverse=True)
+    return sessions, project_groups
+
+
+def latest_with_compact(sessions: list[dict]) -> dict | None:
+    for session in sessions:
+        if session.get("compact"):
+            return session
+    return None
+
+
+def build_decisions(sessions: list[dict]) -> list[dict]:
+    decisions: list[dict] = []
+    seen: set[str] = set()
+    for session in sessions:
+        for ask in session.get("asks") or []:
+            answer = clean_answer(ask.get("answer_raw", ""))
+            if not answer:
+                continue
+            questions = "；".join(ask.get("questions") or [])
+            key = questions + "||" + answer[:80]
+            if key in seen:
+                continue
+            seen.add(key)
+            decisions.append(
+                {
+                    "at": ask.get("at") or session.get("last_at", ""),
+                    "session": session.get("session_id", ""),
+                    "question": redact(questions),
+                    "answer": answer,
+                }
+            )
+    decisions.sort(key=lambda d: d.get("at", ""), reverse=True)
+    return decisions[:MAX_DECISIONS]
+
+
+def build_file_stats(sessions: list[dict]) -> list[dict]:
+    stats: dict[str, dict] = {}
+    for session in sessions:
+        sid = session.get("session_id", "")
+        for path, count in (session.get("files") or {}).items():
+            item = stats.setdefault(path, {"path": path, "edits": 0, "sessions": set()})
+            item["edits"] += int(count)
+            item["sessions"].add(sid)
+    ordered = sorted(stats.values(), key=lambda item: item["edits"], reverse=True)
+    result = []
+    for item in ordered[:MAX_FILES]:
+        result.append(
+            {
+                "path": item["path"],
+                "edits": item["edits"],
+                "sessions": len(item["sessions"]),
+            }
+        )
+    return result
+
+
+def dedupe_items(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        key = re.sub(r"[\s\W_]+", "", item or "").lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(item)
+    return result
+
+
+def _bigrams(text: str) -> set[str]:
+    flat = re.sub(r"[\s\W_]+", "", text or "").lower()
+    return {flat[i : i + 2] for i in range(max(0, len(flat) - 1))}
+
+
+def _mostly_overlaps(text: str, other: str, threshold: float = 0.62) -> bool:
+    left = _bigrams(text)
+    right = _bigrams(other)
+    if not left or not right:
+        return False
+    return len(left & right) / len(left) >= threshold
+
+
+def build_state(project_name: str, groups: list[dict], sessions: list[dict]) -> dict:
+    """Build the hand-off state from the newest work, not the newest compact.
+
+    Compact summaries are snapshots of an older moment. A live session that has
+    not compacted yet is still the most current source, so its last assistant
+    turn (and its TodoWrite list) wins over an older compact's "current work".
+    """
+    latest = sessions[0] if sessions else None
+    latest_compact = latest.get("compact") if latest else None
+    any_compact = latest_with_compact(sessions)
+
+    # The goal should describe the project's main line. The session with the
+    # most human turns is the best local proxy; the last compact's section 1 is
+    # often just the most recent question and used to overwrite the goal.
+    primary = max(
+        sessions,
+        key=lambda s: (human_count(s), s.get("first_at") or ""),
+        default=None,
+    )
+    goal = section_text(primary.get("compact") if primary else None, "1")
+    if not goal and primary:
+        goal = " / ".join(
+            turn["text"] for turn in primary.get("human_turns", [])[:2]
+        )
+    if not goal:
+        goal = section_text(any_compact, "1")
+    if not goal and sessions:
+        first_session = min(
+            sessions,
+            key=lambda s: s.get("first_at") or s.get("last_at") or "9999",
+        )
+        goal = " / ".join(
+            turn["text"] for turn in first_session.get("human_turns", [])[:2]
+        )
+
+    current = section_text(latest_compact, "8")
+    if not current and latest:
+        current = latest.get("last_assistant", "")
+    if not current:
+        current = section_text(any_compact, "8")
+
+    pending = section_text(latest_compact, "7")
+    pending_stale = False
+    if not pending and latest:
+        pending = "\n".join(
+            f"- {todo['content']}"
+            for todo in latest.get("todos") or []
+            if todo.get("status") != "completed" and todo.get("content")
+        )
+    if not pending:
+        pending = section_text(any_compact, "7")
+        pending_stale = bool(pending)
+
+    # An older compact's "next step" is stale once a never-compacted session
+    # has moved on. Only the newest compact may speak for the next step.
+    next_step = section_text(latest_compact, "9")
+    if next_step and pending and _mostly_overlaps(next_step, pending):
+        next_step = ""
+
+    concepts = section_text(latest_compact or any_compact, "2")
+    errors = section_text(latest_compact or any_compact, "4")
+
+    todos = dedupe_items(parse_bullets(pending, MAX_BULLETS))
+    if not todos:
+        for session in sessions:
+            for todo in session.get("todos") or []:
+                if todo.get("status") != "completed":
+                    todos.append(todo["content"])
+            if todos:
+                break
+        todos = dedupe_items(todos)
+
+    return {
+        "version": VERSION,
+        "project": project_name,
+        "updated_at": now_iso(),
+        "aliases": sorted({g["name"] for g in groups if g["name"] != project_name}),
+        "groups": groups,
+        "goal": tidy_block(goal, 1600),
+        "current_work": tidy_block(current, 1600),
+        "pending_text": tidy_block(pending, 2400),
+        "pending_stale": pending_stale,
+        "next_step": tidy_block(next_step, 1400),
+        "concepts": tidy_block(concepts, 1400),
+        "errors": tidy_block(errors, 1200),
+        "todos": todos,
+        "decisions": build_decisions(sessions),
+        "files": build_file_stats(sessions),
+        "sessions": [
+            {
+                "session_id": s.get("session_id", ""),
+                "title": s.get("title", ""),
+                "status": s.get("status", ""),
+                "workspace": s.get("workspace", ""),
+                "cwd": s.get("cwd", ""),
+                "first_at": s.get("first_at", ""),
+                "last_at": s.get("last_at", "") or s.get("group_updated_at", ""),
+                "human_turns": s.get("counts", {}).get("human", 0),
+                "has_compact": bool(s.get("compact")),
+                "missing_transcript": bool(s.get("missing_transcript")),
+                "transcript": s.get("transcript", ""),
+                "counts": s.get("counts", {}),
+            }
+            for s in sessions
+        ],
+    }
+
+
+def render_brief(project_name: str, groups: list[dict], sessions: list[dict], state: dict, manual: str) -> str:
+    updated = fmt_time(state.get("updated_at", "2026-01-01T00:00:00+08:00"))
+    last_active = sessions[0].get("last_at") if sessions else ""
+    group_desc = "、".join(
+        f"{g['name']}（{short(g.get('workspace',''), 40)}）" for g in groups
+    ) or "无"
+
+    lines: list[str] = []
+    lines.append(f"# {project_name}")
+    lines.append("")
+    lines.append(
+        f"> 最后更新：{updated} ｜ 目录匹配：{group_desc} ｜ 会话：{len(sessions)} 个"
+        f" ｜ 最近活动：{fmt_time(last_active)}"
+    )
+    lines.append("")
+    lines.append("<!-- MANUAL:BEGIN -->")
+    lines.append(manual.strip() or DEFAULT_MANUAL)
+    lines.append("<!-- MANUAL:END -->")
+    lines.append("")
+    lines.append("<!-- AUTO:BEGIN -->")
+
+    def add_heading(title: str, body: str):
+        lines.append("")
+        lines.append(f"## {title}")
+        lines.append("")
+        lines.append(body.strip() if body and body.strip() else "（暂无记录）")
+
+    add_heading("项目目标", state.get("goal", ""))
+    add_heading("当前进展", state.get("current_work", ""))
+    if state.get("next_step"):
+        add_heading("可选下一步", state.get("next_step", ""))
+
+    todos = state.get("todos") or []
+    if todos:
+        body = "\n".join(f"- [ ] {item}" for item in todos[:MAX_BULLETS])
+    else:
+        body = state.get("pending_text", "")
+    if body and state.get("pending_stale"):
+        body = "> 以下待办来自较早会话，可能已经过期，请先核对。\n\n" + body
+    add_heading("待办", body)
+
+    decisions = state.get("decisions") or []
+    if decisions:
+        body = "\n".join(
+            f"- **{fmt_date(d.get('at',''))}** 问：{d.get('question','')} → 答：{d.get('answer','')}"
+            for d in decisions
+        )
+    else:
+        body = ""
+    add_heading("关键决策", body)
+
+    files = state.get("files") or []
+    body = "\n".join(
+        f"- `{f['path']}` · 修改 {f['edits']} 次 · {f['sessions']} 个会话"
+        for f in files
+    )
+    add_heading("涉及文件", body)
+
+    if sessions:
+        rows = ["| 会话 | 标题 | 最近活动 | 用户轮次 |", "|---|---|---|---|"]
+        for s in sessions[:20]:
+            title = str(s.get("title", "")).replace("|", "\\|")
+            rows.append(
+                f"| `{s.get('session_id','')[:8]}` | {short(title, 60)} | "
+                f"{fmt_date(s.get('last_at',''))} | {human_count(s)} |"
+            )
+        body = "\n".join(rows)
+    else:
+        body = ""
+    add_heading("关联会话", body)
+
+    add_heading("经验与坑", state.get("errors", ""))
+    add_heading("关键概念", state.get("concepts", ""))
+
+    lines.append("")
+    lines.append("<!-- AUTO:END -->")
+    lines.append("")
+    lines.append("<sub>MANUAL 区手写内容会保留；AUTO 区由记忆管家自动生成。</sub>")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_handoff(
+    project_name: str,
+    groups: list[dict],
+    sessions: list[dict],
+    state: dict,
+    limit: int = MAX_HANDOFF_CHARS,
+) -> str:
+    """A compact, injection-ready card: what to know before continuing.
+
+    `brief.md` is the full archive for a person to read; this card is what the
+    next session sees first, so the goal, current work and next step come first
+    and only the tail can be trimmed when the budget runs out.
+    """
+    updated = fmt_time(state.get("updated_at", ""))
+    last_active = sessions[0].get("last_at") if sessions else ""
+    group_desc = "、".join(
+        str(group.get("name") or "未命名目录") for group in groups
+    ) or "无"
+    lines = [
+        f"# {project_name} · 接续卡片",
+        "",
+        f"- 记忆更新：{updated}",
+        f"- 目录匹配：{group_desc} ｜ 会话：{len(sessions)} 个"
+        f" ｜ 最近活动：{fmt_time(last_active)}",
+        "",
+        "> 这是本机记忆管家生成的项目档案。请直接在此基础上继续，"
+        "不要从头重新分析整个项目；不确定的细节再查文件。",
+        "",
+    ]
+
+    def add(title: str, body: str, budget: int) -> None:
+        clean = tidy_block(body, budget)
+        if clean:
+            lines.extend([f"## {title}", "", clean, ""])
+
+    add("项目目标", state.get("goal", ""), 600)
+    add("当前进展", state.get("current_work", ""), 900)
+    add("下一步", state.get("next_step", ""), 450)
+
+    todos = state.get("todos") or []
+    if todos:
+        body = "\n".join(f"- [ ] {item}" for item in todos[:MAX_BULLETS])
+        if state.get("pending_stale"):
+            body = "> 来自较早会话，可能已过期，先核对。\n\n" + body
+        add("未完成待办", body, 750)
+
+    decisions = state.get("decisions") or []
+    if decisions:
+        body = "\n".join(
+            f"- **{fmt_date(item.get('at',''))}** 问：{item.get('question','')}"
+            f" → 答：{item.get('answer','')}"
+            for item in decisions[:6]
+        )
+        add("关键决策", body, 650)
+
+    files = state.get("files") or []
+    if files:
+        body = "\n".join(
+            f"- `{item['path']}` · 修改 {item['edits']} 次"
+            for item in files[:8]
+        )
+        add("关键文件", body, 500)
+
+    add("坑与经验", state.get("errors", ""), 450)
+    add("关键概念", state.get("concepts", ""), 350)
+
+    if sessions:
+        body = "\n".join(
+            f"- {fmt_date(session.get('last_at',''))} · "
+            f"{short(session.get('title') or session.get('session_id','')[:8], 50)}"
+            f"（`{session.get('session_id','')[:8]}`）"
+            for session in sessions[:6]
+        )
+        add("最近的会话", body, 400)
+
+    text = "\n".join(lines).rstrip() + "\n"
+    if len(text) > limit:
+        text = text[:limit].rsplit("\n", 1)[0].rstrip()
+        text += "\n\n（接续卡片已截断；完整档案见 brief.md）\n"
+    return text
+
+
+def render_changelog(project_name: str, sessions: list[dict]) -> str:
+    lines = [f"# {project_name} · 会话变更日志", ""]
+    for session in sessions:
+        title = session.get("title") or session.get("session_id", "")[:8]
+        lines.append(f"## {fmt_date(session.get('last_at',''))} · {title}")
+        lines.append("")
+        counts = session.get("counts") or {}
+        tools = counts.get("tool_use") or {}
+        tool_desc = " / ".join(
+            f"{name} {count}" for name, count in sorted(tools.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        ) or "无"
+        lines.append(
+            f"- 会话：`{session.get('session_id','')[:8]}`"
+            f" ｜ 用户轮次：{counts.get('human',0)} ｜ 工具：{tool_desc}"
+        )
+        if session.get("missing_transcript"):
+            lines.append("- 备注：找不到 transcript，仅保留会话摘要")
+        compact = session.get("compact")
+        current = section_text(compact, "8") or session.get("group_last_assistant", "")
+        if current:
+            flat = re.sub(r"\s+", " ", tidy_block(current, 400)).strip()
+            lines.append(f"- 最近工作：{flat}")
+        pending = section_text(compact, "7")
+        if pending:
+            bullets = parse_bullets(pending, 3)
+            if bullets:
+                lines.append("- 待办：" + "；".join(short(b, 100) for b in bullets))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def read_manual(brief_path: Path) -> str:
+    try:
+        text = brief_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    match = MANUAL_RE.search(text)
+    return match.group(1).strip() if match else ""
+
+
+def write_manual(brief_path: Path, manual: str) -> None:
+    """Replace only the MANUAL block, leaving the AUTO archive untouched.
+
+    A missing brief gets a minimal manual block; the following rebuild fills in
+    the generated sections. The caller is responsible for rejecting marker
+    injection in `manual`.
+    """
+    clean = str(manual or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    block = (
+        "<!-- MANUAL:BEGIN -->\n"
+        f"{clean}\n"
+        "<!-- MANUAL:END -->"
+    )
+    try:
+        text = brief_path.read_text(encoding="utf-8")
+    except OSError:
+        text = ""
+    if MANUAL_RE.search(text):
+        text = MANUAL_RE.sub(lambda _match: block, text, count=1)
+    elif text.strip():
+        text = text.rstrip() + "\n\n" + block + "\n"
+    else:
+        text = f"# {brief_path.parent.name}\n\n{block}\n"
+    atomic_write_text(brief_path, text)
+
+
+def _manual_error(manual: str) -> str:
+    if len(manual) > MAX_MANUAL_CHARS:
+        return f"手写内容太长（{len(manual)} 字，上限 {MAX_MANUAL_CHARS} 字）。"
+    if "<!-- MANUAL:BEGIN -->" in manual or "<!-- MANUAL:END -->" in manual:
+        return "手写内容不能包含 MANUAL 标记。"
+    return ""
+
+
+def project_index_entry(project_dir: Path, doc: dict) -> dict:
+    state = load_json(project_dir / "state.json", {})
+    sessions = state.get("sessions") if isinstance(state, dict) else []
+    if not isinstance(sessions, list):
+        sessions = []
+    last_active = ""
+    if sessions and isinstance(sessions[0], dict):
+        last_active = str(sessions[0].get("last_at") or "")
+    return {
+        "name": str(doc.get("name") or project_dir.name),
+        "aliases": sorted(
+            {
+                clean_alias(alias)
+                for alias in list(doc.get("aliases") or []) + project_group_names(doc)
+                if clean_alias(alias)
+            }
+        ),
+        "sessions": len(sessions) or len(doc.get("session_ids") or []),
+        "last_active": last_active or str(doc.get("updated_at") or ""),
+        "path": project_dir.relative_to(DATA_DIR).as_posix(),
+    }
+
+
+def collect_index_entries() -> tuple[list[dict], list[str]]:
+    """Rebuild index rows from every project.json; name the ones we cannot read."""
+    entries: list[dict] = []
+    broken: list[str] = []
+    projects_dir = DATA_DIR / "projects"
+    if not projects_dir.is_dir():
+        return entries, broken
+    for project_json in sorted(projects_dir.glob("*/project.json")):
+        doc = load_json(project_json)
+        if not isinstance(doc, dict):
+            broken.append(project_json.parent.name)
+            continue
+        if project_is_hidden(doc):
+            continue
+        try:
+            entries.append(project_index_entry(project_json.parent, doc))
+        except (OSError, ValueError):
+            broken.append(project_json.parent.name)
+    entries.sort(key=lambda item: item.get("last_active", ""), reverse=True)
+    return entries, broken
+
+
+def update_index(project_name: str, state: dict, project_dir: Path) -> None:
+    """Rebuild index.json from project.json files, then refresh this project.
+
+    Rebuilding every time is cheap (one JSON per project) and means a missing,
+    shrunken or hand-edited index heals on the next capture. Private projects
+    are left out on purpose, so they are never auto-injected.
+    """
+    index_path = DATA_DIR / "index.json"
+    projects, broken = collect_index_entries()
+    projects = [item for item in projects if item.get("name") != project_name]
+    project_doc = load_json(project_dir / "project.json", {})
+    is_hidden = isinstance(project_doc, dict) and project_is_hidden(project_doc)
+    if not is_hidden:
+        sessions = state.get("sessions") or []
+        projects.append(
+            {
+                "name": project_name,
+                "aliases": state.get("aliases") or [],
+                "sessions": len(sessions),
+                "last_active": sessions[0].get("last_at", "") if sessions else "",
+                "path": project_dir.relative_to(DATA_DIR).as_posix(),
+            }
+        )
+    projects.sort(key=lambda item: item.get("last_active", ""), reverse=True)
+    index = {
+        "version": VERSION,
+        "updated_at": now_iso(),
+        "rebuilt_at": now_iso(),
+        "projects": projects,
+    }
+    if broken:
+        index["broken_projects"] = broken
+    atomic_write_json(index_path, index)
+
+
+def load_project_sessions(project_dir: Path) -> list[dict]:
+    sessions: list[dict] = []
+    sessions_dir = project_dir / "sessions"
+    if not sessions_dir.is_dir():
+        return sessions
+    for path in sorted(sessions_dir.glob("*.json")):
+        record = load_json(path)
+        if isinstance(record, dict) and record.get("session_id"):
+            sessions.append(record)
+    return sessions
+
+
+def merge_captured_sessions(sessions: list[dict], captured: list[dict]) -> list[dict]:
+    """Keep sessions captured since the last migration; groups do not hold them."""
+    merged = {
+        str(session.get("session_id")): session
+        for session in sessions
+        if session.get("session_id")
+    }
+    for record in captured:
+        sid = str(record.get("session_id") or "")
+        if sid and sid not in merged:
+            merged[sid] = record
+    ordered = list(merged.values())
+    ordered.sort(
+        key=lambda s: str(s.get("last_at") or s.get("group_updated_at") or ""),
+        reverse=True,
+    )
+    return ordered
+
+
+def merge_project_groups(groups: list[dict], existing: dict) -> list[dict]:
+    """Keep workspace groups added by capture that no group folder backs."""
+    known = {
+        (str(group.get("name") or ""), norm_path(str(group.get("workspace") or "")))
+        for group in groups
+    }
+    for group in existing.get("groups") or []:
+        if not isinstance(group, dict) or not group.get("workspace"):
+            continue
+        key = (
+            str(group.get("name") or ""),
+            norm_path(str(group.get("workspace") or "")),
+        )
+        if key in known:
+            continue
+        groups.append(group)
+        known.add(key)
+    return groups
+
+
+def load_links_doc() -> tuple[dict | None, str]:
+    """Read links.json; a broken file is reported, never overwritten."""
+    path = DATA_DIR / "links.json"
+    if not path.is_file():
+        return {"version": 1, "links": {}}, ""
+    doc = load_json(path)
+    if not isinstance(doc, dict):
+        return None, "links.json 不是 JSON 对象"
+    if not isinstance(doc.get("links"), dict):
+        return None, "links.json 里的 links 不是 JSON 对象"
+    return doc, ""
+
+
+def write_links_doc(doc: dict) -> None:
+    doc["version"] = 1
+    doc["updated_at"] = now_iso()
+    atomic_write_json(DATA_DIR / "links.json", doc)
+
+
+# ---------------------------------------------------------------- history / undo
+
+ACTION_LABELS = {
+    "move": "移动",
+    "remove": "移出",
+    "restore": "放回",
+    "init": "新建",
+    "forget": "删除",
+    "private": "私密",
+    "rename": "改名",
+    "archive": "归档",
+    "alias": "别名",
+    "setdir": "目录",
+    "merge": "合并",
+    "manual": "手写备注",
+    "undo": "撤回",
+}
+
+
+def history_path() -> Path:
+    return DATA_DIR / "operations.ndjson"
+
+
+def undo_path() -> Path:
+    return DATA_DIR / "undo-stack.json"
+
+
+def _trim_history() -> None:
+    path = history_path()
+    try:
+        if path.stat().st_size <= MAX_HISTORY_BYTES:
+            return
+        lines = path.read_text(encoding="utf-8").splitlines()[-500:]
+        atomic_write_text(path, "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def append_history(entry: dict) -> None:
+    """Append one line to the operation log; logging never breaks an action."""
+    try:
+        path = history_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _trim_history()
+    except OSError:
+        pass
+
+
+def load_undo_stack() -> list[dict]:
+    doc = load_json(undo_path())
+    if isinstance(doc, dict):
+        items = doc.get("items")
+    elif isinstance(doc, list):
+        items = doc
+    else:
+        items = []
+    if not isinstance(items, list):
+        return []
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and str(item.get("action") or "")
+    ]
+
+
+def write_undo_stack(items: list[dict]) -> None:
+    atomic_write_json(
+        undo_path(),
+        {
+            "version": 1,
+            "updated_at": now_iso(),
+            "items": items[-MAX_UNDO_ITEMS:],
+        },
+    )
+
+
+def record_operation(
+    action: str,
+    summary: str,
+    payload: dict | None = None,
+) -> dict:
+    """Write history, and remember how to undo when a payload is given."""
+    entry = {
+        "id": uuid.uuid4().hex[:8],
+        "at": now_iso(),
+        "action": action,
+        "summary": summary,
+    }
+    try:
+        append_history(entry)
+        if payload is not None:
+            items = load_undo_stack()
+            items.append({**entry, "payload": payload})
+            write_undo_stack(items)
+    except Exception:
+        pass
+    return entry
+
+
+def show_history(limit: int = 10) -> int:
+    path = history_path()
+    entries: list[dict] = []
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, dict) and item.get("summary"):
+                    entries.append(item)
+        except OSError:
+            entries = []
+    if not entries:
+        print("还没有操作记录。")
+        return EXIT_OK
+
+    undoable = {str(item.get("id")) for item in load_undo_stack()}
+    limit = max(1, limit)
+    shown = entries[-limit:][::-1]
+    print(f"最近操作（共 {len(entries)} 条，可撤回 {len(undoable)} 条）：")
+    for item in shown:
+        action = str(item.get("action") or "")
+        label = ACTION_LABELS.get(action, action or "其他")
+        mark = "  [可撤回]" if str(item.get("id")) in undoable else ""
+        print(
+            f"  {fmt_time(str(item.get('at') or '')):<16} {label:<4} "
+            f"{short(str(item.get('summary') or ''), 90)}{mark}"
+        )
+    if len(entries) > limit:
+        print(f"  …更早的 {len(entries) - limit} 条已省略")
+    print("\n撤回最后一条：/mem undo")
+    return EXIT_OK
+
+
+def _restore_link(session_id: str, previous) -> None:
+    links, link_error = load_links_doc()
+    if link_error:
+        return
+    if isinstance(previous, dict):
+        links["links"][session_id] = previous
+    else:
+        links["links"].pop(session_id, None)
+    write_links_doc(links)
+
+
+def detach_session(session_id: str) -> int:
+    """Remove every archive and link, without leaving a removed/ marker."""
+    lock = acquire_capture_lock()
+    if lock is None:
+        return EXIT_SKIP
+    try:
+        links, link_error = load_links_doc()
+        if link_error:
+            return EXIT_ERROR
+        for project_dir, _doc in iter_project_docs():
+            archive = project_dir / "sessions" / f"{session_id}.json"
+            if archive.is_file():
+                stash_archive(archive, f"{project_dir.name}-undo")
+                rebuild_project(project_dir, drop_ids=[session_id])
+        links["links"].pop(session_id, None)
+        write_links_doc(links)
+    except Exception:
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+    return EXIT_OK
+
+
+def _deleted_backup_dir(name: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = DATA_DIR / "backups" / "deleted"
+    dst = base / f"{stamp}-{safe_name(name)}"
+    counter = 2
+    while dst.exists():
+        dst = base / f"{stamp}-{safe_name(name)}-{counter}"
+        counter += 1
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    return dst
+
+
+def _restore_deleted_project(name: str, backup: str) -> tuple[bool, str]:
+    source = Path(backup)
+    if not source.is_dir():
+        return False, f"备份目录不存在：{source}"
+    target = DATA_DIR / "projects" / safe_name(name)
+    if target.exists():
+        return False, f"项目目录已存在，未覆盖：{target}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(source), str(target))
+    return True, f"项目「{name}」已从备份恢复。"
+
+
+def _undo_rename(payload: dict) -> tuple[bool, str]:
+    old = str(payload.get("old") or "")
+    new = str(payload.get("new") or "")
+    old_path = str(payload.get("old_path") or "")
+    new_path = str(payload.get("new_path") or "")
+    if not old or not new or not old_path or not new_path:
+        return False, "记录缺少项目名或路径"
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        return False, "另一个捕获正在进行，请稍后重试"
+    try:
+        new_dir = DATA_DIR / new_path
+        old_dir = DATA_DIR / old_path
+        doc = load_json(new_dir / "project.json")
+        if not isinstance(doc, dict):
+            # A previous attempt may already have moved it back.
+            doc = load_json(old_dir / "project.json")
+            if isinstance(doc, dict) and norm_name(doc.get("name")) == norm_name(old):
+                new_dir = old_dir
+            else:
+                return False, f"找不到项目目录：{new_dir}"
+
+        expected = str(payload.get("created_at") or "")
+        if expected and str(doc.get("created_at") or "") != expected:
+            return False, "项目已被重新创建，未撤回以免误改新数据。"
+        current = norm_name(doc.get("name"))
+        if current not in (norm_name(new), norm_name(old)):
+            return False, f"项目当前名称是「{doc.get('name')}」，与改名记录不符。"
+
+        if str(new_dir) != str(old_dir):
+            if (
+                os.path.normcase(str(new_dir)) != os.path.normcase(str(old_dir))
+                and os.path.lexists(str(old_dir))
+            ):
+                other = load_json(old_dir / "project.json")
+                if not (
+                    isinstance(other, dict)
+                    and expected
+                    and str(other.get("created_at") or "") == expected
+                ):
+                    return False, f"旧目录已被其他项目占用：{old_dir}"
+            move_project_dir(new_dir, old_dir)
+
+        doc = load_json(old_dir / "project.json") or {}
+        doc["name"] = old
+        doc["aliases"] = [
+            str(alias)
+            for alias in payload.get("previous_aliases") or []
+            if alias
+        ]
+        doc["updated_at"] = now_iso()
+        archived_links = doc.get("archived_links")
+        if isinstance(archived_links, dict):
+            for link in archived_links.values():
+                if isinstance(link, dict) and norm_name(link.get("project")) == norm_name(new):
+                    link["project"] = old
+        atomic_write_json(old_dir / "project.json", doc)
+
+        links, link_error = load_links_doc()
+        if not link_error:
+            changed = False
+            for link in links["links"].values():
+                if isinstance(link, dict) and norm_name(link.get("project")) == norm_name(new):
+                    link["project"] = old
+                    changed = True
+            if changed:
+                write_links_doc(links)
+
+        rebuild_project(old_dir)
+        return True, f"项目「{new}」已改回「{old}」。"
+    except Exception as exc:
+        return False, f"撤回改名失败：{exc}"
+    finally:
+        release_capture_lock(lock)
+
+
+def _undo_manual(payload: dict) -> tuple[bool, str]:
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        return False, "记录缺少项目名"
+    lock = acquire_capture_lock()
+    if lock is None:
+        return False, "另一个捕获正在进行，请稍后重试"
+    try:
+        found = find_project_doc(name)
+        if not found:
+            return False, f"项目「{name}」已经不存在。"
+        project_dir, doc = found
+        expected = str(payload.get("created_at") or "")
+        if expected and str(doc.get("created_at") or "") != expected:
+            return False, "项目已被重新创建，未撤回以免误改新数据。"
+        brief_path = project_dir / "brief.md"
+        current = read_manual(brief_path)
+        written = str(payload.get("new_manual") or "")
+        if current.strip() != written.strip():
+            return False, "手写备注后来又被修改过，未撤回以免覆盖新内容。"
+        previous = str(payload.get("previous_manual") or "")
+        error = _manual_error(previous)
+        if error:
+            return False, f"撤回内容无法写回：{error}"
+        write_manual(brief_path, previous)
+        rebuild_project(project_dir)
+        return True, f"「{name}」的手写备注已恢复。"
+    except Exception as exc:
+        return False, f"撤回手写备注失败：{exc}"
+    finally:
+        release_capture_lock(lock)
+
+
+def _undo_alias(payload: dict) -> tuple[bool, str]:
+    name = clean_alias(payload.get("name"))
+    if not name:
+        return False, "记录缺少项目名"
+    lock = acquire_capture_lock()
+    if lock is None:
+        return False, "另一个捕获正在进行，请稍后重试"
+    try:
+        found = find_project_doc(name)
+        if not found:
+            return False, f"项目「{name}」已经不存在。"
+        project_dir, doc = found
+        expected = str(payload.get("created_at") or "")
+        if expected and str(doc.get("created_at") or "") != expected:
+            return False, "项目已被重新创建，未撤回以免误改新数据。"
+
+        current = [
+            clean_alias(item) for item in doc.get("aliases") or [] if clean_alias(item)
+        ]
+        added = [clean_alias(item) for item in payload.get("added") or [] if clean_alias(item)]
+        removed = [clean_alias(item) for item in payload.get("removed") or [] if clean_alias(item)]
+        changed = False
+        skipped: list[str] = []
+
+        for alias in added:
+            kept = [
+                item for item in current if norm_name(item) != norm_name(alias)
+            ]
+            if len(kept) != len(current):
+                current = kept
+                changed = True
+
+        for alias in removed:
+            if any(norm_name(item) == norm_name(alias) for item in current):
+                continue
+            owner = name_owner(alias, exclude_dir=project_dir)
+            if owner is not None:
+                owner_name = str(owner[1].get("name") or owner[0].name)
+                skipped.append(f"{alias}（已被「{owner_name}」使用）")
+                continue
+            current.append(alias)
+            changed = True
+
+        if changed:
+            doc["aliases"] = current
+            doc["updated_at"] = now_iso()
+            atomic_write_json(project_dir / "project.json", doc)
+
+        links, link_error = load_links_doc()
+        if link_error:
+            return False, link_error
+        claims = project_name_claims(project_dir, doc)
+        links_changed = False
+        for raw_sid, old in (payload.get("links_before") or {}).items():
+            sid = str(raw_sid)
+            if not isinstance(old, dict):
+                continue
+            if norm_name(old.get("project")) not in claims:
+                continue
+            link = links["links"].get(sid)
+            if isinstance(link, dict) and norm_name(link.get("project")) == norm_name(name):
+                links["links"][sid] = old
+                links_changed = True
+        if links_changed:
+            write_links_doc(links)
+
+        if changed or links_changed:
+            rebuild_project(project_dir)
+
+        if not changed and not links_changed:
+            return True, "别名状态没有需要恢复的改动。"
+        message = f"「{name}」的别名已恢复。"
+        if skipped:
+            message += " 未能恢复：" + "、".join(skipped) + "。"
+        return True, message
+    except Exception as exc:
+        return False, f"撤回别名失败：{exc}"
+    finally:
+        release_capture_lock(lock)
+
+
+def _undo_setdir(payload: dict) -> tuple[bool, str]:
+    name = clean_alias(payload.get("name"))
+    if not name:
+        return False, "记录缺少项目名"
+    lock = acquire_capture_lock()
+    if lock is None:
+        return False, "另一个捕获正在进行，请稍后重试"
+    try:
+        found = find_project_doc(name)
+        if not found:
+            return False, f"项目「{name}」已经不存在。"
+        project_dir, doc = found
+        expected = str(payload.get("created_at") or "")
+        if expected and str(doc.get("created_at") or "") != expected:
+            return False, "项目已被重新创建，未撤回以免误改新数据。"
+
+        groups = ensure_group_ids(
+            [dict(group) for group in doc.get("groups") or [] if isinstance(group, dict)],
+            name,
+        )
+        added_ids = {
+            str(item) for item in payload.get("added_group_ids") or [] if str(item)
+        }
+        before = [
+            (str(group.get("id") or ""), str(group.get("name") or ""), norm_path(group.get("workspace") or ""))
+            for group in groups
+        ]
+
+        groups = [
+            group for group in groups if str(group.get("id") or "") not in added_ids
+        ]
+        skipped: list[str] = []
+        for raw in payload.get("removed_groups") or []:
+            if not isinstance(raw, dict):
+                continue
+            restored = ensure_group_ids([dict(raw)], name)[0]
+            group_id = str(restored.get("id") or "")
+            workspace = norm_path(restored.get("workspace") or "")
+            if any(str(group.get("id") or "") == group_id for group in groups):
+                continue
+            if workspace and any(
+                norm_path(group.get("workspace") or "") == workspace
+                for group in groups
+            ):
+                skipped.append(str(restored.get("workspace") or group_id))
+                continue
+            groups.append(restored)
+
+        optouts = [
+            str(item) for item in doc.get("workspace_optouts") or [] if str(item).strip()
+        ]
+        added_optouts = {
+            norm_path(str(item))
+            for item in payload.get("added_optouts") or []
+            if str(item).strip()
+        }
+        optouts = [
+            item for item in optouts if norm_path(item) not in added_optouts
+        ]
+        for raw in payload.get("removed_optouts") or []:
+            item = str(raw or "").strip()
+            if not item:
+                continue
+            key = norm_path(item)
+            if any(norm_path(existing) == key for existing in optouts):
+                continue
+            optouts.append(item)
+
+        after = [
+            (str(group.get("id") or ""), str(group.get("name") or ""), norm_path(group.get("workspace") or ""))
+            for group in groups
+        ]
+        if before == after and optouts == [
+            str(item) for item in doc.get("workspace_optouts") or [] if str(item).strip()
+        ]:
+            return True, "目录状态没有需要恢复的改动。"
+
+        doc = {**doc, "groups": groups, "updated_at": now_iso()}
+        if optouts:
+            doc["workspace_optouts"] = optouts
+        else:
+            doc.pop("workspace_optouts", None)
+        atomic_write_json(project_dir / "project.json", doc)
+        rebuild_project(project_dir)
+
+        message = f"「{name}」的目录匹配已恢复。"
+        if skipped:
+            message += " 已跳过（目录已被其他目录匹配占用）：" + "、".join(skipped) + "。"
+        return True, message
+    except Exception as exc:
+        return False, f"撤回目录设置失败：{exc}"
+    finally:
+        release_capture_lock(lock)
+
+
+def _undo_merge(payload: dict) -> tuple[bool, str]:
+    source_name = clean_alias(payload.get("source"))
+    target_name = clean_alias(payload.get("target"))
+    if not source_name or not target_name:
+        return False, "记录缺少源项目或目标项目"
+    source_path = _data_relative(payload.get("source_path"))
+    backup_path = _data_relative(payload.get("source_backup"))
+    if source_path is None or backup_path is None:
+        return False, "记录里的项目路径无效，未撤回。"
+    lock = acquire_capture_lock()
+    if lock is None:
+        return False, "另一个捕获正在进行，请稍后重试"
+    try:
+        found = find_project_doc(target_name)
+        if not found:
+            return False, f"目标项目「{target_name}」已经不存在。"
+        target_dir, target_doc = found
+        expected = str(payload.get("target_created_at") or "")
+        if expected and str(target_doc.get("created_at") or "") != expected:
+            return False, "目标项目已被重新创建，未撤回以免误改新数据。"
+
+        links, link_error = load_links_doc()
+        if link_error:
+            return False, link_error
+
+        source_exists = source_path.exists()
+        if backup_path.exists():
+            if source_exists:
+                return False, f"源目录已存在，未覆盖：{source_path}"
+            source_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(backup_path), str(source_path))
+        elif not source_exists:
+            return False, "源项目备份不存在，无法恢复。"
+
+        copied_file_ids = [
+            str(item) for item in payload.get("copied_file_ids") or [] if str(item)
+        ]
+        for sid in copied_file_ids:
+            target_archive = target_dir / "sessions" / f"{sid}.json"
+            source_archive = source_path / "sessions" / f"{sid}.json"
+            if not target_archive.is_file():
+                continue
+            source_archive.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if source_archive.is_file():
+                    if target_archive.stat().st_mtime > source_archive.stat().st_mtime:
+                        os.replace(str(target_archive), str(source_archive))
+                    else:
+                        target_archive.unlink()
+                else:
+                    os.replace(str(target_archive), str(source_archive))
+            except OSError:
+                target_mtime = (
+                    target_archive.stat().st_mtime if target_archive.is_file() else 0
+                )
+                if source_archive.is_file() and source_archive.stat().st_mtime >= target_mtime:
+                    target_archive.unlink(missing_ok=True)
+                else:
+                    shutil.copy2(str(target_archive), str(source_archive))
+                    target_archive.unlink(missing_ok=True)
+
+        target_doc = load_json(target_dir / "project.json") or target_doc
+        added_ids = {
+            str(item) for item in payload.get("target_added_ids") or [] if str(item)
+        }
+        target_doc["session_ids"] = [
+            str(item)
+            for item in target_doc.get("session_ids") or []
+            if str(item) not in added_ids
+        ]
+        added_aliases = {
+            norm_name(str(item))
+            for item in payload.get("added_aliases") or []
+            if str(item).strip()
+        }
+        target_doc["aliases"] = [
+            clean_alias(item)
+            for item in target_doc.get("aliases") or []
+            if clean_alias(item) and norm_name(item) not in added_aliases
+        ]
+        added_groups = {
+            str(item) for item in payload.get("added_group_ids") or [] if str(item)
+        }
+        target_doc["groups"] = [
+            dict(group)
+            for group in target_doc.get("groups") or []
+            if isinstance(group, dict)
+            and str(group.get("id") or "") not in added_groups
+        ]
+        added_optouts = {
+            norm_path(str(item))
+            for item in payload.get("added_optouts") or []
+            if str(item).strip()
+        }
+        optouts = [
+            str(item)
+            for item in target_doc.get("workspace_optouts") or []
+            if str(item).strip() and norm_path(str(item)) not in added_optouts
+        ]
+        for raw in payload.get("removed_optouts") or []:
+            item = str(raw or "").strip()
+            if item and not any(norm_path(existing) == norm_path(item) for existing in optouts):
+                optouts.append(item)
+        if optouts:
+            target_doc["workspace_optouts"] = optouts
+        else:
+            target_doc.pop("workspace_optouts", None)
+        target_doc["updated_at"] = now_iso()
+        atomic_write_json(target_dir / "project.json", target_doc)
+
+        links_changed = False
+        for raw_sid in payload.get("links_added") or []:
+            sid = str(raw_sid)
+            link = links["links"].get(sid)
+            if isinstance(link, dict) and link_targets_project(
+                link, target_dir, target_doc
+            ):
+                del links["links"][sid]
+                links_changed = True
+        for raw_sid, old in (payload.get("links_before") or {}).items():
+            sid = str(raw_sid)
+            if not isinstance(old, dict):
+                continue
+            link = links["links"].get(sid)
+            if isinstance(link, dict) and link_targets_project(
+                link, target_dir, target_doc
+            ):
+                links["links"][sid] = old
+                links_changed = True
+        if links_changed:
+            write_links_doc(links)
+
+        restored_markers = 0
+        for item in payload.get("stashed_removed") or []:
+            if not isinstance(item, dict):
+                continue
+            marker = _data_relative(item.get("path"))
+            stashed = _data_relative(item.get("backup"))
+            if marker is None or stashed is None:
+                continue
+            if marker.exists() or not stashed.is_file():
+                continue
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(stashed), str(marker))
+            restored_markers += 1
+
+        rebuild_project(source_path)
+        rebuild_project(target_dir)
+        detail = f"源项目「{source_name}」已恢复，目标项目的新增内容已回滚。"
+        if restored_markers:
+            detail += f" 恢复了 {restored_markers} 条 removed 标记。"
+        return True, detail
+    except Exception as exc:
+        return False, f"撤回合并失败：{exc}"
+    finally:
+        release_capture_lock(lock)
+
+
+def _apply_undo(action: str, payload: dict) -> tuple[bool, str]:
+    if action == "move":
+        session_id = str(payload.get("session_id") or "")
+        if not session_id:
+            return False, "记录缺少会话 id"
+        sources = [str(name) for name in payload.get("from") or [] if name]
+        previous = payload.get("previous_link")
+        if sources:
+            rc = move_session(
+                session_id,
+                sources[0],
+                cwd=str(payload.get("cwd") or ""),
+                quiet=True,
+                no_capture=True,
+                record=False,
+            )
+            if rc != EXIT_OK:
+                return False, f"移回「{sources[0]}」失败（退出码 {rc}）"
+            _restore_link(session_id, previous)
+            return True, f"会话 {session_id[:8]} 已移回「{sources[0]}」。"
+        rc = detach_session(session_id)
+        if rc != EXIT_OK:
+            return False, "取消会话关联失败"
+        _restore_link(session_id, previous)
+        return True, f"会话 {session_id[:8]} 已恢复为未归属状态。"
+
+    if action == "remove":
+        session_id = str(payload.get("session_id") or "")
+        if not session_id:
+            return False, "记录缺少会话 id"
+        sources = [str(name) for name in payload.get("from") or [] if name]
+        previous = payload.get("previous_link")
+        if sources:
+            rc = restore_session(
+                session_id,
+                project_name=sources[0],
+                quiet=True,
+                record=False,
+            )
+            if rc != EXIT_OK:
+                return False, f"放回「{sources[0]}」失败（退出码 {rc}）"
+            _restore_link(session_id, previous)
+            return True, f"会话 {session_id[:8]} 已放回「{sources[0]}」。"
+        _restore_link(session_id, previous)
+        return True, f"会话 {session_id[:8]} 的项目关联已恢复。"
+
+    if action == "restore":
+        session_id = str(payload.get("session_id") or "")
+        if not session_id:
+            return False, "记录缺少会话 id"
+        rc = remove_session(session_id, quiet=True, record=False)
+        if rc not in (EXIT_OK, EXIT_SKIP):
+            return False, f"重新移出失败（退出码 {rc}）"
+        return True, f"会话 {session_id[:8]} 已重新移出。"
+
+    if action == "private":
+        name = str(payload.get("name") or "")
+        if not name:
+            return False, "记录缺少项目名"
+        rc = set_project_private(
+            name,
+            bool(payload.get("previous")),
+            quiet=True,
+            record=False,
+        )
+        if rc != EXIT_OK:
+            return False, f"恢复「{name}」的私密标记失败（退出码 {rc}）"
+        label = "私密" if payload.get("previous") else "公开"
+        return True, f"「{name}」已恢复为{label}。"
+
+    if action == "forget":
+        name = str(payload.get("name") or "")
+        backup = str(payload.get("backup") or "")
+        if not name or not backup:
+            return False, "记录缺少项目名或备份路径"
+        ok, detail = _restore_deleted_project(name, backup)
+        if not ok:
+            return False, detail
+        links, link_error = load_links_doc()
+        if not link_error:
+            for sid, link in (payload.get("links") or {}).items():
+                if not isinstance(link, dict):
+                    continue
+                current = links["links"].get(sid)
+                if current is None or str(current.get("project") or "") == name:
+                    links["links"][sid] = link
+            write_links_doc(links)
+        reindex_projects()
+        return True, detail
+
+    if action == "init":
+        name = str(payload.get("name") or "")
+        if not name:
+            return False, "记录缺少项目名"
+        found = find_project_doc(name)
+        if not found:
+            return False, f"项目「{name}」已经不存在。"
+        project_dir, project_doc = found
+        created_at = str(payload.get("created_at") or "")
+        if created_at and str(project_doc.get("created_at") or "") != created_at:
+            return False, f"项目「{name}」已被重新创建，未撤回以免误删新数据。"
+        dest = _deleted_backup_dir(name)
+        shutil.move(str(project_dir), str(dest))
+        links, link_error = load_links_doc()
+        if not link_error:
+            wanted = name.strip().lower()
+            links["links"] = {
+                sid: link
+                for sid, link in (links.get("links") or {}).items()
+                if not (
+                    isinstance(link, dict)
+                    and str(link.get("project") or "").strip().lower() == wanted
+                )
+            }
+            write_links_doc(links)
+        reindex_projects()
+        return True, f"项目「{name}」已移入 {dest}。"
+
+    if action == "alias":
+        return _undo_alias(payload)
+
+    if action == "setdir":
+        return _undo_setdir(payload)
+
+    if action == "merge":
+        return _undo_merge(payload)
+
+    if action == "manual":
+        return _undo_manual(payload)
+
+    if action == "rename":
+        return _undo_rename(payload)
+
+    if action == "archive":
+        name = str(payload.get("name") or "")
+        if not name:
+            return False, "记录缺少项目名"
+        found = find_project_doc(name)
+        if not found:
+            return False, f"项目「{name}」已经不存在。"
+        _project_dir, project_doc = found
+        expected = str(payload.get("created_at") or "")
+        if expected and str(project_doc.get("created_at") or "") != expected:
+            return False, "项目已被重新创建，未撤回以免误改新数据。"
+        target = bool(payload.get("previous"))
+        if bool(project_doc.get("archived")) == target:
+            label = "归档" if target else "未归档"
+            return True, f"「{name}」已经处于{label}状态。"
+        rc = set_project_archived(
+            name,
+            target,
+            quiet=True,
+            record=False,
+            expected_created_at=expected,
+        )
+        if rc != EXIT_OK:
+            return False, f"恢复归档状态失败（退出码 {rc}）"
+        label = "归档" if target else "未归档"
+        return True, f"「{name}」已恢复为{label}。"
+
+    return False, f"未知操作类型：{action or '空'}"
+
+
+def undo_last() -> int:
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+    try:
+        items = load_undo_stack()
+        if not items:
+            print("[跳过] 没有可撤回的操作。")
+            return EXIT_SKIP
+        item = items.pop()
+        write_undo_stack(items)
+    except Exception as exc:
+        print(f"[失败] 读取撤回记录失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    ok, detail = _apply_undo(str(item.get("action") or ""), payload)
+    if not ok:
+        try:
+            current = load_undo_stack()
+            current.append(item)
+            write_undo_stack(current)
+        except Exception:
+            pass
+        print(f"[失败] 撤回失败：{detail}")
+        return EXIT_ERROR
+
+    summary = str(item.get("summary") or item.get("action") or "上一条操作")
+    record_operation("undo", f"撤回：{summary}")
+    print(f"[完成] 已撤回：{summary}")
+    if detail:
+        print(f"  {detail}")
+    return EXIT_OK
+
+
+def rebuild_project(
+    project_dir: Path,
+    *,
+    drop_ids: tuple[str, ...] | list[str] = (),
+    add_ids: tuple[str, ...] | list[str] = (),
+) -> tuple[str, list[dict], dict]:
+    """Rewrite state/brief/changelog after a membership change.
+
+    `capture_session` keeps old ids on purpose; a move or removal must drop the
+    id it names, so this rebuild takes the ids to drop explicitly.
+    """
+    project_doc = load_json(project_dir / "project.json") or {}
+    name = str(project_doc.get("name") or project_dir.name)
+    groups = ensure_group_ids(
+        [group for group in project_doc.get("groups") or [] if isinstance(group, dict)],
+        name,
+    )
+    sessions = load_project_sessions(project_dir)
+    state = build_state(name, groups, sessions)
+    aliases = sorted(
+        {
+            clean_alias(alias)
+            for alias in project_doc.get("aliases") or []
+            if clean_alias(alias)
+        }
+    )
+    state["aliases"] = sorted(
+        set(aliases) | set(project_group_names(project_doc))
+    )
+
+    brief_path = project_dir / "brief.md"
+    brief = render_brief(name, groups, sessions, state, read_manual(brief_path))
+    changelog = render_changelog(name, sessions)
+    handoff = render_handoff(name, groups, sessions, state)
+
+    drop = {str(item) for item in drop_ids}
+    session_ids = [
+        str(item)
+        for item in project_doc.get("session_ids") or []
+        if str(item) not in drop
+    ]
+    for item in list(add_ids) + [
+        str(session.get("session_id")) for session in sessions if session.get("session_id")
+    ]:
+        item = str(item)
+        if item and item not in session_ids:
+            session_ids.append(item)
+
+    project_doc = {
+        **project_doc,
+        "version": VERSION,
+        "name": name,
+        "updated_at": now_iso(),
+        "aliases": aliases,
+        "groups": groups,
+        "session_ids": session_ids,
+    }
+    atomic_write_json(project_dir / "project.json", project_doc)
+    atomic_write_json(project_dir / "state.json", state)
+    atomic_write_text(brief_path, brief)
+    atomic_write_text(project_dir / "handoff.md", handoff)
+    atomic_write_text(project_dir / "changelog.md", changelog)
+    update_index(name, state, project_dir)
+    return name, sessions, state
+
+
+def stash_archive(path: Path, label: str) -> Path | None:
+    """Move a duplicate archive out of the way, keeping it under backups/."""
+    if not path.is_file():
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = DATA_DIR / "backups" / "session-archives" / f"{stamp}-{safe_name(label)}"
+    dst = base / path.name
+    counter = 2
+    while dst.exists():
+        dst = base / f"{path.stem}-{counter}{path.suffix}"
+        counter += 1
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(path), str(dst))
+    return dst
+
+
+def removed_session_projects(session_id: str) -> list[str]:
+    """Projects that hold a removed/ archive for this session."""
+    names: list[str] = []
+    projects_dir = DATA_DIR / "projects"
+    if not projects_dir.is_dir():
+        return names
+    for path in projects_dir.glob(f"*/removed/{session_id}.json"):
+        if path.is_file():
+            names.append(path.parent.parent.name)
+    return names
+
+
+def projects_holding_session(session_id: str) -> list[tuple[Path, dict]]:
+    """Every project whose id list or sessions/ folder names this session."""
+    owners: list[tuple[Path, dict]] = []
+    for project_dir, doc in iter_project_docs():
+        has_id = session_id in {str(item) for item in doc.get("session_ids") or []}
+        has_archive = (project_dir / "sessions" / f"{session_id}.json").is_file()
+        if has_id or has_archive:
+            owners.append((project_dir, doc))
+    return owners
+
+
+def migrate_project(project_name: str, dry_run: bool) -> int:
+    config = load_config()
+    all_groups = discover_groups()
+    groups = [g for g in all_groups if project_name_for(g, config) == project_name]
+    if not groups:
+        print(f"[错误] 没有找到归到「{project_name}」的旧版数据。")
+        known = sorted({project_name_for(g, config) for g in all_groups})
+        if known:
+            print("可用项目：" + "、".join(known))
+        return 1
+
+    existing = find_project_doc(project_name)
+    if existing and is_archived(existing[1]):
+        archived_name = str(existing[1].get("name") or existing[0].name)
+        print(f"[失败] 项目「{archived_name}」已归档；先 /mem archive {archived_name} off 再迁移。")
+        return EXIT_ERROR
+    project_dir = existing[0] if existing else DATA_DIR / "projects" / safe_name(project_name)
+    if existing:
+        existing_project = existing[1]
+    else:
+        loaded = load_json(project_dir / "project.json")
+        existing_project = loaded if isinstance(loaded, dict) else {}
+    display_name = str(existing_project.get("name") or project_name)
+    sessions, group_meta = build_sessions(groups)
+    removed_ids = {
+        path.stem
+        for path in (project_dir / "removed").glob("*.json")
+        if path.is_file()
+    }
+    if removed_ids:
+        sessions = [
+            session
+            for session in sessions
+            if str(session.get("session_id")) not in removed_ids
+        ]
+    sessions = merge_captured_sessions(sessions, load_project_sessions(project_dir))
+    group_meta = ensure_group_ids(
+        merge_project_groups(group_meta, existing_project), project_name
+    )
+    state = build_state(project_name, group_meta, sessions)
+
+    brief_path = project_dir / "brief.md"
+    manual = read_manual(brief_path) if not dry_run else (
+        read_manual(brief_path) or DEFAULT_MANUAL
+    )
+    brief = render_brief(project_name, group_meta, sessions, state, manual)
+    changelog = render_changelog(project_name, sessions)
+    handoff = render_handoff(project_name, group_meta, sessions, state)
+
+    if dry_run:
+        print(f"=== 迁移预览：{project_name}（未写入任何文件）===")
+        for group in group_meta:
+            print(f"目录匹配：{group['name']} ｜ 工作目录={group['workspace'] or '未知'}")
+        print(f"会话：{len(sessions)} 个")
+        for session in sessions:
+            counts = session.get("counts") or {}
+            tools = counts.get("tool_use") or {}
+            print(
+                f"  - {session['session_id'][:8]} ｜ {short(session.get('title',''), 40)}"
+                f" ｜ {fmt_date(session.get('last_at',''))}"
+                f" ｜ 人类轮次 {counts.get('human',0)}"
+                f" ｜ 工具 {', '.join(f'{k}:{v}' for k, v in sorted(tools.items(), key=lambda kv: kv[1], reverse=True)[:5]) or '无'}"
+                f"{' ｜ 缺 transcript' if session.get('missing_transcript') else ''}"
+            )
+        print(
+            f"\nbrief.md：{len(brief)} 字符 ｜ handoff.md：{len(handoff)} 字符"
+            f" ｜ changelog.md：{len(changelog)} 字符"
+        )
+        print(f"目标：{short(state.get('goal',''), 200)}")
+        print(f"待办：{len(state.get('todos') or [])} 条 ｜ 决策：{len(state.get('decisions') or [])} 条 ｜ 文件：{len(state.get('files') or [])} 个")
+        print("\n--- brief.md 预览 ---\n")
+        print(brief)
+        return 0
+
+    if not (DATA_DIR / "config.json").exists():
+        atomic_write_json(DATA_DIR / "config.json", DEFAULT_CONFIG)
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "sessions").mkdir(parents=True, exist_ok=True)
+
+    created_at = existing_project.get("created_at") or now_iso()
+    aliases: list[str] = []
+    for alias in existing_project.get("aliases") or []:
+        alias = clean_alias(alias)
+        if not alias:
+            continue
+        if norm_name(alias) in {norm_name(item) for item in aliases}:
+            continue
+        if norm_name(alias) == norm_name(display_name):
+            continue
+        aliases.append(alias)
+    project_doc = {
+        **existing_project,
+        "version": VERSION,
+        "name": display_name,
+        "created_at": created_at,
+        "updated_at": now_iso(),
+        "aliases": aliases,
+        "groups": group_meta,
+        "session_ids": [s.get("session_id", "") for s in sessions],
+    }
+    atomic_write_json(project_dir / "project.json", project_doc)
+    atomic_write_json(project_dir / "state.json", state)
+    atomic_write_text(project_dir / "brief.md", brief)
+    atomic_write_text(project_dir / "handoff.md", handoff)
+    atomic_write_text(project_dir / "changelog.md", changelog)
+    for session in sessions:
+        sid = session.get("session_id") or "unknown"
+        atomic_write_json(
+            project_dir / "sessions" / f"{sid}.json",
+            {"version": VERSION, **session},
+        )
+    update_index(display_name, state, project_dir)
+
+    print(f"[完成] 已生成 {project_dir}")
+    print(f"  brief.md     {len(brief)} 字符")
+    print(f"  state.json   {len(state.get('sessions') or [])} 个会话")
+    print(f"  changelog.md {len(sessions)} 条记录")
+    return 0
+
+
+CAPTURE_LOCK_NAME = ".capture.lock"
+# Kept for diagnostics only. Mutual exclusion uses the OS file lock, which the
+# OS releases the moment the process dies, so a killed hook cannot block a
+# capture for two minutes the way a bare lock file did.
+CAPTURE_LOCK_STALE_SECONDS = 20
+
+
+def norm_path(path: str) -> str:
+    return str(path or "").replace("\\", "/").rstrip("/").lower()
+
+
+def is_broad_workspace(workspace: str) -> bool:
+    """A workshop shared by many projects identifies none.
+
+    Mirrors the plugin's guard: a drive root, a user's home, or an ancestor of
+    the memory directory itself (such as D:\\demo) would otherwise claim
+    every session under it.
+    """
+    path = norm_path(workspace)
+    if not path or re.fullmatch(r"[a-z]:", path):
+        return True
+    if re.fullmatch(r"[a-z]:/users/[^/]+", path):
+        return True
+    for memory_root in {norm_path(str(DATA_DIR)), norm_path(str(DEFAULT_DATA_DIR))}:
+        if memory_root == path or memory_root.startswith(path + "/"):
+            return True
+    return False
+
+
+def iter_project_docs():
+    projects_dir = DATA_DIR / "projects"
+    if not projects_dir.is_dir():
+        return
+    for project_json in sorted(projects_dir.glob("*/project.json")):
+        doc = load_json(project_json)
+        if isinstance(doc, dict):
+            yield project_json.parent, doc
+
+
+def find_project_matches(name: str) -> list[tuple[Path, dict]]:
+    """Every project whose name or alias equals `name`, in index order."""
+    wanted = norm_name(name)
+    if not wanted:
+        return []
+    matches: list[tuple[Path, dict]] = []
+    for project_dir, doc in iter_project_docs():
+        names = (
+            [doc.get("name")]
+            + list(doc.get("aliases") or [])
+            + project_group_names(doc)
+            + [project_dir.name]
+        )
+        if any(norm_name(item) == wanted for item in names if item):
+            matches.append((project_dir, doc))
+    return matches
+
+
+def find_project_doc(name: str) -> tuple[Path, dict] | None:
+    matches = find_project_matches(name)
+    return matches[0] if matches else None
+
+
+def project_name_claims(project_dir: Path, doc: dict) -> set[str]:
+    """Every name that can resolve to this project, except its folder name."""
+    claims = {norm_name(doc.get("name")), norm_name(project_dir.name)}
+    claims.update(norm_name(alias) for alias in doc.get("aliases") or [] if alias)
+    claims.update(norm_name(label) for label in project_group_names(doc))
+    return {claim for claim in claims if claim}
+
+
+def name_owner(text: str, exclude_dir: Path | None = None):
+    """The first project other than `exclude_dir` claiming this name."""
+    wanted = norm_name(text)
+    if not wanted:
+        return None
+    for project_dir, doc in iter_project_docs():
+        if exclude_dir is not None and project_dir == exclude_dir:
+            continue
+        if wanted in project_name_claims(project_dir, doc):
+            return project_dir, doc
+    return None
+
+
+def validate_alias(value: str, project_name: str) -> tuple[str, str]:
+    alias = clean_alias(value)
+    if not alias:
+        return "", "别名不能为空。"
+    if len(alias) > 80:
+        return "", "别名太长（最多 80 个字符）。"
+    if any(ord(char) < 32 or ord(char) == 127 for char in alias):
+        return "", "别名不能包含控制字符。"
+    if any(token in alias for token in ("=>", "->", "→")):
+        return "", "别名不能包含 =>、-> 或 →。"
+    if alias.startswith("-"):
+        return "", "别名不能以 - 开头。"
+    if norm_name(alias) == norm_name(project_name):
+        return "", "别名不能和项目名相同。"
+    return alias, ""
+
+
+def link_names(project_dir: Path, doc: dict) -> set[str]:
+    """Names a link may use for this project, including aliases."""
+    names = {norm_name(doc.get("name")), norm_name(project_dir.name)}
+    names.update(norm_name(alias) for alias in doc.get("aliases") or [] if alias)
+    names.update(norm_name(label) for label in project_group_names(doc))
+    return {name for name in names if name}
+
+
+def link_targets_project(link, project_dir: Path, doc: dict) -> bool:
+    if not isinstance(link, dict):
+        return False
+    wanted = norm_name(link.get("project"))
+    if not wanted:
+        return False
+    if wanted in link_names(project_dir, doc):
+        return True
+    found = find_project_doc(str(link.get("project") or ""))
+    return bool(found and found[0] == project_dir)
+
+
+def drop_archived_link(project_dir: Path, session_id: str) -> None:
+    """Keep a session that moved out from coming back on unarchive."""
+    doc = load_json(project_dir / "project.json")
+    if not isinstance(doc, dict):
+        return
+    links = doc.get("archived_links")
+    if not isinstance(links, dict) or session_id not in links:
+        return
+    links.pop(session_id, None)
+    doc["archived_links"] = links
+    atomic_write_json(project_dir / "project.json", doc)
+
+
+def resolve_capture_project(session_id: str, cwd: str) -> tuple[Path, dict] | None:
+    """Find the project a live session belongs to: link, id, then workspace."""
+    links = load_json(DATA_DIR / "links.json")
+    if isinstance(links, dict):
+        link = (links.get("links") or {}).get(session_id)
+        if isinstance(link, dict) and link.get("project"):
+            found = find_project_doc(str(link["project"]))
+            if found and not is_archived(found[1]):
+                return found
+
+    best: tuple[str, Path, dict] | None = None
+    for project_dir, doc in iter_project_docs():
+        if is_archived(doc):
+            continue
+        if session_id not in (doc.get("session_ids") or []):
+            continue
+        stamp = str(doc.get("updated_at") or "")
+        if best is None or stamp > best[0]:
+            best = (stamp, project_dir, doc)
+    if best:
+        return best[1], best[2]
+
+    cwd_norm = norm_path(cwd)
+    if cwd_norm:
+        # A session explicitly moved out must not be pulled back in by its old
+        # workspace. An explicit link or id above still wins, and a different
+        # project's workspace can still claim it.
+        removed_names = set(removed_session_projects(session_id))
+        best = None
+        best_length = -1
+        for project_dir, doc in iter_project_docs():
+            if is_archived(doc) or project_dir.name in removed_names:
+                continue
+            for group in doc.get("groups") or []:
+                if not isinstance(group, dict):
+                    continue
+                workspace = norm_path(group.get("workspace") or "")
+                if not workspace or is_broad_workspace(workspace):
+                    continue
+                if cwd_norm != workspace and not cwd_norm.startswith(workspace + "/"):
+                    continue
+                stamp = str(doc.get("updated_at") or "")
+                if len(workspace) > best_length or (
+                    len(workspace) == best_length and best and stamp > best[0]
+                ):
+                    best = (stamp, project_dir, doc)
+                    best_length = len(workspace)
+        if best:
+            return best[1], best[2]
+    return None
+
+
+def acquire_capture_lock() -> tuple[Path, object] | None:
+    """One capture at a time across sessions and processes; skip if busy.
+
+    The reservation itself is an OS byte-range lock, not a bare lock file: if a
+    hook is killed, Windows or POSIX releases it immediately. The file keeps
+    pid/owner metadata so `/mem doctor` can explain who held it last.
+    """
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock = DATA_DIR / CAPTURE_LOCK_NAME
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            handle = lock.open("a+b")
+        except OSError:
+            return None
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.1)
+            continue
+
+        try:
+            owner = {
+                "pid": os.getpid(),
+                "token": uuid.uuid4().hex,
+                "created_at": now_iso(),
+                "owner": "memory_engine",
+            }
+            handle.seek(0)
+            handle.truncate()
+            handle.write(json.dumps(owner, ensure_ascii=False).encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        except OSError:
+            pass
+        return lock, handle
+
+
+def release_capture_lock(lock: tuple[Path, object] | None) -> None:
+    if not lock:
+        return
+    _path, handle = lock
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def learn_workspace(
+    groups: list[dict],
+    cwd: str,
+    project_name: str,
+    optouts: tuple[str, ...] | list[str] = (),
+) -> list[dict]:
+    """Remember the narrow folder a project actually works in.
+
+    Older data may contain only broad workspaces like D:\\demo, which the
+    matcher deliberately ignores. Learning the real cwd makes the next session
+    start in that folder auto-claim correctly. A workspace removed through
+    setdir goes into workspace_optouts so capture does not learn it back.
+    """
+    workspace = normalize_file_path(cwd)
+    if not workspace or is_broad_workspace(workspace):
+        return groups
+    wanted = norm_path(workspace)
+    for optout in optouts:
+        blocked = norm_path(str(optout or ""))
+        if blocked and (wanted == blocked or wanted.startswith(blocked + "/")):
+            return groups
+    known = {
+        norm_path(str(group.get("workspace") or ""))
+        for group in groups
+        if isinstance(group, dict)
+    }
+    if norm_path(workspace) in known:
+        return groups
+    groups.append(
+        {
+            "id": uuid.uuid4().hex,
+            "name": project_name,
+            "workspace": workspace,
+            "source": "capture",
+            "learned_at": now_iso(),
+        }
+    )
+    return groups
+
+
+def capture_session(
+    session_id: str,
+    project_name: str = "",
+    cwd: str = "",
+    transcript_path: str = "",
+    event: str = "",
+    force: bool = False,
+    quiet: bool = False,
+) -> int:
+    """Update one project archive from a live session's transcript.
+
+    Cheap when nothing changed: the session record keeps the transcript's size
+    and mtime, so a second event in the same moment skips without parsing.
+    Everything that decides ownership or freshness happens under the lock, so a
+    link/move finishing at the same moment cannot make this write to the wrong
+    project or with a stale marker.
+    """
+    def say(text: str) -> None:
+        if not quiet:
+            print(text)
+
+    session_id = (session_id or "").strip()
+    if not session_id:
+        say("[跳过] 没有会话 id。")
+        return EXIT_SKIP
+
+    transcript = Path(transcript_path) if transcript_path else find_transcript(session_id)
+    if transcript is None or not transcript.is_file():
+        say(f"[跳过] 找不到会话 {session_id[:8]} 的 transcript。")
+        return EXIT_SKIP
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        say("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    try:
+        try:
+            stat = transcript.stat()
+        except OSError as exc:
+            say(f"[跳过] 读取 transcript 失败：{exc}")
+            return EXIT_SKIP
+
+        # Resolve after taking the lock: a move that just finished must win.
+        if project_name:
+            project = find_project_doc(project_name)
+            if not project:
+                say(f"[跳过] 找不到项目「{project_name}」。")
+                return EXIT_SKIP
+        else:
+            project = resolve_capture_project(session_id, cwd)
+            if not project:
+                say(f"[跳过] 会话 {session_id[:8]} 未归属任何项目。")
+                return EXIT_SKIP
+        project_dir, project_doc = project
+        if is_archived(project_doc):
+            say(
+                f"[跳过] 项目「{project_doc.get('name') or project_dir.name}」"
+                "已归档，未自动捕获；先 /mem archive <项目> off 再继续。"
+            )
+            return EXIT_SKIP
+        sessions_dir = project_dir / "sessions"
+
+        def load_session_records() -> dict[str, dict]:
+            records: dict[str, dict] = {}
+            if not sessions_dir.is_dir():
+                return records
+            for session_file in sorted(sessions_dir.glob("*.json")):
+                record = load_json(session_file)
+                if not isinstance(record, dict):
+                    continue
+                sid = str(record.get("session_id") or session_file.stem)
+                if sid:
+                    records[sid] = record
+            return records
+
+        def already_captured(previous: dict) -> bool:
+            marker = previous.get("capture")
+            if force or not isinstance(marker, dict):
+                return False
+            return (
+                marker.get("transcript_size") == stat.st_size
+                and marker.get("transcript_mtime_ns") == stat.st_mtime_ns
+            )
+
+        records = load_session_records()
+        if already_captured(records.get(session_id) or {}):
+            say(f"[跳过] transcript 未变化：{session_id[:8]}")
+            return EXIT_SKIP
+
+        previous = records.get(session_id) or {}
+        record = parse_transcript(transcript)
+        now = now_iso()
+        name = str(project_doc.get("name") or project_dir.name)
+
+        groups = ensure_group_ids(
+            [
+                group
+                for group in project_doc.get("groups") or []
+                if isinstance(group, dict)
+            ],
+            name,
+        )
+        groups = learn_workspace(
+            groups,
+            cwd or record.get("cwd") or "",
+            name,
+            project_doc.get("workspace_optouts") or [],
+        )
+        group_names = [
+            str(group.get("name"))
+            for group in groups
+            if group.get("name")
+        ]
+
+        record["missing_transcript"] = False
+        record["groups"] = group_names or list(previous.get("groups") or [])
+        record["workspace"] = (
+            cwd or record.get("cwd") or previous.get("workspace") or ""
+        )
+        record["status"] = "active"
+        record["last_event"] = event or "capture"
+        record["group_updated_at"] = now
+        record["group_title"] = previous.get("group_title") or ""
+        record["group_last_user"] = previous.get("group_last_user") or ""
+        record["group_last_assistant"] = previous.get("group_last_assistant") or ""
+        if not record.get("title"):
+            record["title"] = previous.get("title") or session_id[:8]
+        record["capture"] = {
+            "event": event or "capture",
+            "captured_at": now,
+            "transcript_size": stat.st_size,
+            "transcript_mtime_ns": stat.st_mtime_ns,
+        }
+        records[session_id] = record
+
+        sessions = sorted(
+            records.values(),
+            key=lambda item: str(
+                item.get("last_at") or item.get("group_updated_at") or ""
+            ),
+            reverse=True,
+        )
+        state = build_state(name, groups, sessions)
+        aliases = sorted(
+            {
+                clean_alias(alias)
+                for alias in project_doc.get("aliases") or []
+                if clean_alias(alias)
+            }
+        )
+        state["aliases"] = sorted(
+            set(aliases) | set(project_group_names(project_doc))
+        )
+
+        brief_path = project_dir / "brief.md"
+        brief = render_brief(name, groups, sessions, state, read_manual(brief_path))
+        changelog = render_changelog(name, sessions)
+        handoff = render_handoff(name, groups, sessions, state)
+
+        ordered_ids = [
+            str(item.get("session_id"))
+            for item in sessions
+            if item.get("session_id")
+        ]
+        for old_id in project_doc.get("session_ids") or []:
+            old_id = str(old_id)
+            if old_id and old_id not in ordered_ids:
+                ordered_ids.append(old_id)
+
+        project_doc = {
+            **project_doc,
+            "version": VERSION,
+            "name": name,
+            "updated_at": now,
+            "last_capture_at": now,
+            "last_capture_event": event or "capture",
+            "aliases": aliases,
+            "groups": groups,
+            "session_ids": ordered_ids,
+        }
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(project_dir / "project.json", project_doc)
+        atomic_write_json(project_dir / "state.json", state)
+        atomic_write_text(brief_path, brief)
+        atomic_write_text(project_dir / "handoff.md", handoff)
+        atomic_write_text(project_dir / "changelog.md", changelog)
+        atomic_write_json(
+            sessions_dir / f"{session_id}.json",
+            {"version": VERSION, **record},
+        )
+        update_index(name, state, project_dir)
+    except Exception as exc:  # a hook must never break the turn
+        say(f"[失败] 更新项目档案失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    say(
+        f"[完成] {name} · 会话 {session_id[:8]} · 用户轮次 "
+        f"{(record.get('counts') or {}).get('human', 0)} · "
+        f"{len(sessions)} 个会话"
+    )
+    return EXIT_OK
+
+
+def move_session(
+    session_id: str,
+    project_name: str,
+    cwd: str = "",
+    quiet: bool = False,
+    no_capture: bool = False,
+    record: bool = True,
+) -> int:
+    """Make `project_name` the one project that owns a session.
+
+    Archives in other projects are moved here (or set aside under backups/ when
+    this one already has a copy); their ids are dropped and both sides rebuilt.
+    The link is rewritten so later captures keep filing the session here.
+    """
+    def say(text: str) -> None:
+        if not quiet:
+            print(text)
+
+    session_id = (session_id or "").strip()
+    if not session_id:
+        say("[跳过] 没有会话 id。")
+        return EXIT_SKIP
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        say("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    source_names: list[str] = []
+    target_name = ""
+    previous_link = None
+    try:
+        target = find_project_doc(project_name)
+        if not target:
+            say(f"[失败] 找不到项目「{project_name}」。")
+            return EXIT_ERROR
+        target_dir, target_doc = target
+        target_name = str(target_doc.get("name") or target_dir.name)
+        if is_archived(target_doc):
+            say(
+                f"[失败] 项目「{target_name}」已归档；"
+                f"先 /mem archive {target_name} off 再关联。"
+            )
+            return EXIT_ERROR
+
+        links, link_error = load_links_doc()
+        if link_error:
+            say(f"[失败] {link_error}，未改动任何文件。")
+            return EXIT_ERROR
+        previous_link = links["links"].get(session_id)
+
+        owners = projects_holding_session(session_id)
+        target_archive = target_dir / "sessions" / f"{session_id}.json"
+        target_archive.parent.mkdir(parents=True, exist_ok=True)
+
+        for project_dir, doc in owners:
+            if project_dir == target_dir:
+                continue
+            source_names.append(str(doc.get("name") or project_dir.name))
+            archive = project_dir / "sessions" / f"{session_id}.json"
+            if archive.is_file():
+                if target_archive.exists():
+                    stash_archive(archive, project_dir.name)
+                else:
+                    shutil.move(str(archive), str(target_archive))
+            drop_archived_link(project_dir, session_id)
+            rebuild_project(project_dir, drop_ids=[session_id])
+
+        # Any removed/ archive is a stale ownership marker once the session is
+        # explicitly linked here, including one left in the target project.
+        for project_dir, _ in iter_project_docs():
+            removed_archive = project_dir / "removed" / f"{session_id}.json"
+            if removed_archive.is_file():
+                stash_archive(removed_archive, f"{project_dir.name}-removed")
+
+        # Learn the narrow working folder before rebuilding, so the next
+        # session started there matches without another explicit link.
+        target_groups = ensure_group_ids(
+            [
+                group
+                for group in target_doc.get("groups") or []
+                if isinstance(group, dict)
+            ],
+            target_name,
+        )
+        target_groups = learn_workspace(
+            target_groups,
+            cwd,
+            target_name,
+            target_doc.get("workspace_optouts") or [],
+        )
+        if target_groups != (target_doc.get("groups") or []):
+            target_doc = {**target_doc, "groups": target_groups}
+            atomic_write_json(target_dir / "project.json", target_doc)
+
+        # Ensure the target id is present; the capture below refreshes the
+        # record from the transcript when one exists.
+        rebuild_project(target_dir, add_ids=[session_id])
+
+        links["links"][session_id] = {
+            "project": target_name,
+            "at": now_iso(),
+            "cwd": cwd,
+        }
+        write_links_doc(links)
+
+        previous_project = (
+            str(previous_link.get("project") or "")
+            if isinstance(previous_link, dict)
+            else ""
+        )
+        changed = (
+            bool(source_names)
+            or not isinstance(previous_link, dict)
+            or previous_project != target_name
+        )
+        if record and changed:
+            summary = (
+                f"把会话 {session_id[:8]} 从「"
+                + "、".join(source_names)
+                + f"」移到「{target_name}」"
+                if source_names
+                else f"把会话 {session_id[:8]} 关联到「{target_name}」"
+            )
+            record_operation(
+                "move",
+                summary,
+                {
+                    "session_id": session_id,
+                    "from": source_names,
+                    "to": target_name,
+                    "previous_link": previous_link,
+                    "cwd": cwd,
+                },
+            )
+    except Exception as exc:
+        say(f"[失败] 移动会话失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    capture_rc = EXIT_SKIP
+    transcript = find_transcript(session_id) if not no_capture else None
+    if transcript and transcript.is_file():
+        capture_rc = capture_session(
+            session_id,
+            project_name=target_name,
+            cwd=cwd,
+            event="move",
+            force=True,
+            quiet=True,
+        )
+
+    if source_names:
+        say(
+            f"[完成] 已把会话 {session_id[:8]} 从「"
+            + "、".join(source_names)
+            + f"」移到「{target_name}」。"
+        )
+    else:
+        say(f"[完成] 已把会话 {session_id[:8]} 关联到「{target_name}」。")
+    if capture_rc == EXIT_ERROR:
+        say("[提示] 归属已更新，但刷新档案失败；下次捕获会自动重试。")
+    elif capture_rc == EXIT_SKIP and not no_capture and not transcript:
+        say("[提示] 找不到 transcript，只迁移了已有档案。")
+    return EXIT_OK
+
+
+def remove_session(
+    session_id: str,
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Take a session out of every project, keeping its archive in removed/.
+
+    The transcript is never touched. `restore` can put the archive back and
+    re-parse the transcript, so nothing is lost.
+    """
+    def say(text: str) -> None:
+        if not quiet:
+            print(text)
+
+    session_id = (session_id or "").strip()
+    if not session_id:
+        say("[跳过] 没有会话 id。")
+        return EXIT_SKIP
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        say("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    removed_from: list[str] = []
+    link_removed = False
+    previous_link = None
+    try:
+        links, link_error = load_links_doc()
+        if link_error:
+            say(f"[失败] {link_error}，未改动任何文件。")
+            return EXIT_ERROR
+        previous_link = links["links"].get(session_id)
+
+        for project_dir, doc in projects_holding_session(session_id):
+            name = str(doc.get("name") or project_dir.name)
+            archive = project_dir / "sessions" / f"{session_id}.json"
+            if archive.is_file():
+                removed_dir = project_dir / "removed"
+                removed_dir.mkdir(parents=True, exist_ok=True)
+                dst = removed_dir / f"{session_id}.json"
+                if dst.exists():
+                    stash_archive(dst, f"{project_dir.name}-removed")
+                shutil.move(str(archive), str(dst))
+            drop_archived_link(project_dir, session_id)
+            rebuild_project(project_dir, drop_ids=[session_id])
+            removed_from.append(name)
+
+        if session_id in links["links"]:
+            del links["links"][session_id]
+            write_links_doc(links)
+            link_removed = True
+    except Exception as exc:
+        say(f"[失败] 移除会话失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if record and (removed_from or link_removed):
+        summary = (
+            f"把会话 {session_id[:8]} 移出「"
+            + "、".join(removed_from)
+            + "」"
+            if removed_from
+            else f"取消会话 {session_id[:8]} 的项目关联"
+        )
+        record_operation(
+            "remove",
+            summary,
+            {
+                "session_id": session_id,
+                "from": removed_from,
+                "previous_link": previous_link,
+            },
+        )
+
+    if removed_from:
+        say(
+            f"[完成] 已把会话 {session_id[:8]} 移出「"
+            + "、".join(removed_from)
+            + "」；档案保留在 removed/，transcript 未删除。"
+        )
+        return EXIT_OK
+    if link_removed:
+        say(f"[完成] 已取消会话 {session_id[:8]} 的项目关联。")
+        return EXIT_OK
+    say(f"[跳过] 会话 {session_id[:8]} 未归属任何项目。")
+    return EXIT_SKIP
+
+
+def restore_session(
+    session_id: str,
+    project_name: str = "",
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Put a removed archive back and relink the session to its project."""
+    def say(text: str) -> None:
+        if not quiet:
+            print(text)
+
+    session_id = (session_id or "").strip()
+    if not session_id:
+        say("[跳过] 没有会话 id。")
+        return EXIT_SKIP
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        say("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    project_dir: Path | None = None
+    project_name_resolved = ""
+    link_cwd = ""
+    try:
+        links, link_error = load_links_doc()
+        if link_error:
+            say(f"[失败] {link_error}，未改动任何文件。")
+            return EXIT_ERROR
+
+        candidates = [
+            (path.parent.parent, load_json(path.parent.parent / "project.json") or {}, path)
+            for path in (DATA_DIR / "projects").glob(f"*/removed/{session_id}.json")
+            if path.is_file()
+        ]
+        if project_name:
+            wanted = project_name.strip().lower()
+            candidates = [
+                item
+                for item in candidates
+                if wanted
+                in {
+                    str(item[1].get("name") or "").lower(),
+                    *[str(alias).lower() for alias in item[1].get("aliases") or []],
+                }
+            ]
+        if not candidates:
+            say(f"[跳过] 没有找到会话 {session_id[:8]} 的 removed 档案。")
+            return EXIT_SKIP
+        if len(candidates) > 1:
+            names = "、".join(
+                str(doc.get("name") or directory.name)
+                for directory, doc, _ in candidates
+            )
+            say(
+                f"[跳过] 会话 {session_id[:8]} 在多个项目里都有 removed 档案："
+                f"{names}；请用 --project 指定。"
+            )
+            return EXIT_SKIP
+
+        project_dir, project_doc, removed = candidates[0]
+        project_name_resolved = str(project_doc.get("name") or project_dir.name)
+        if is_archived(project_doc):
+            say(
+                f"[跳过] 项目「{project_name_resolved}」已归档；"
+                f"先 /mem archive {project_name_resolved} off 再放回。"
+            )
+            return EXIT_SKIP
+        record = load_json(removed) or {}
+        link_cwd = str(record.get("workspace") or record.get("cwd") or "")
+
+        groups = ensure_group_ids(
+            [
+                group
+                for group in project_doc.get("groups") or []
+                if isinstance(group, dict)
+            ],
+            project_name_resolved,
+        )
+        groups = learn_workspace(
+            groups,
+            link_cwd,
+            project_name_resolved,
+            project_doc.get("workspace_optouts") or [],
+        )
+        if groups != (project_doc.get("groups") or []):
+            project_doc = {**project_doc, "groups": groups}
+            atomic_write_json(project_dir / "project.json", project_doc)
+
+        sessions_dir = project_dir / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        live = sessions_dir / f"{session_id}.json"
+        if live.exists():
+            stash_archive(removed, f"{project_dir.name}-restore")
+        else:
+            shutil.move(str(removed), str(live))
+        rebuild_project(project_dir, add_ids=[session_id])
+
+        links["links"][session_id] = {
+            "project": project_name_resolved,
+            "at": now_iso(),
+            "cwd": link_cwd,
+        }
+        write_links_doc(links)
+    except Exception as exc:
+        say(f"[失败] 恢复会话失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    transcript = find_transcript(session_id)
+    if transcript and transcript.is_file():
+        capture_session(
+            session_id,
+            project_name=project_name_resolved,
+            cwd=link_cwd,
+            event="restore",
+            force=True,
+            quiet=True,
+        )
+
+    if record:
+        record_operation(
+            "restore",
+            f"把会话 {session_id[:8]} 放回「{project_name_resolved}」",
+            {"session_id": session_id, "project": project_name_resolved},
+        )
+    say(f"[完成] 已把会话 {session_id[:8]} 放回「{project_name_resolved}」。")
+    return EXIT_OK
+
+
+def init_project(
+    project_name: str,
+    cwd: str = "",
+    private: bool = False,
+    record: bool = True,
+) -> int:
+    """Create an empty project archive so a new session can start from it."""
+    project_name = (project_name or "").strip()
+    if not project_name:
+        print("[失败] 项目名不能为空。")
+        return EXIT_ERROR
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    try:
+        existing = find_project_doc(project_name)
+        if existing:
+            print(f"[跳过] 项目「{project_name}」已存在：{existing[0]}")
+            return EXIT_SKIP
+
+        project_dir = DATA_DIR / "projects" / safe_name(project_name)
+        if project_dir.exists():
+            print(
+                f"[失败] 目录已存在但没有可用的 project.json：{project_dir}\n"
+                "为避免覆盖，请先检查或移走该目录。"
+            )
+            return EXIT_ERROR
+
+        groups = learn_workspace([], cwd, project_name)
+        if cwd and not groups:
+            print(f"[提示] 工作目录太宽，未写入目录匹配：{cwd}")
+        now = now_iso()
+        sessions: list[dict] = []
+        state = build_state(project_name, groups, sessions)
+        state["aliases"] = []
+
+        brief = render_brief(project_name, groups, sessions, state, DEFAULT_MANUAL)
+        changelog = render_changelog(project_name, sessions)
+        handoff = render_handoff(project_name, groups, sessions, state)
+
+        project_dir.mkdir(parents=True, exist_ok=True)
+        (project_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        project_doc = {
+            "version": VERSION,
+            "name": project_name,
+            "created_at": now,
+            "updated_at": now,
+            "aliases": [],
+            "groups": groups,
+            "session_ids": [],
+            "private": bool(private),
+        }
+        atomic_write_json(project_dir / "project.json", project_doc)
+        atomic_write_json(project_dir / "state.json", state)
+        atomic_write_text(project_dir / "brief.md", brief)
+        atomic_write_text(project_dir / "handoff.md", handoff)
+        atomic_write_text(project_dir / "changelog.md", changelog)
+        update_index(project_name, state, project_dir)
+    except Exception as exc:
+        print(f"[失败] 创建项目失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if record:
+        record_operation(
+            "init",
+            f"创建项目「{project_name}」",
+            {"name": project_name, "created_at": now},
+        )
+    print(f"[完成] 已创建项目「{project_name}」：{project_dir}")
+    if groups:
+        print(f"  目录匹配：{groups[0].get('workspace')}")
+    if private:
+        print("  已标记为私密：不进入索引，也不会自动注入。")
+    print(f"  下一步：/mem link {project_name} 把这个会话接进去。")
+    return EXIT_OK
+
+
+def refresh_handoffs() -> tuple[int, list[str]]:
+    """Regenerate injection cards from each project's existing state.json."""
+    refreshed, failed = 0, []
+    for project_dir, doc in iter_project_docs():
+        if is_archived(doc):
+            continue
+        state = load_json(project_dir / "state.json")
+        if not isinstance(state, dict):
+            failed.append(str(doc.get("name") or project_dir.name))
+            continue
+        name = str(doc.get("name") or project_dir.name)
+        text = render_handoff(
+            name,
+            list(doc.get("groups") or []),
+            list(state.get("sessions") or []),
+            state,
+        )
+        atomic_write_text(project_dir / "handoff.md", text)
+        refreshed += 1
+    return refreshed, failed
+
+
+def reindex_projects() -> int:
+    """Rebuild index.json and refresh handoffs; refuse on a broken project.json."""
+    entries, broken = collect_index_entries()
+    if broken:
+        print("[失败] 以下 project.json 无法读取，拒绝用残缺数据重建索引：")
+        for name in broken:
+            print(f"  - {name}")
+        print("请修复这些文件（或整个目录）后重试。")
+        return EXIT_ERROR
+    index = {
+        "version": VERSION,
+        "updated_at": now_iso(),
+        "rebuilt_at": now_iso(),
+        "projects": entries,
+    }
+    atomic_write_json(DATA_DIR / "index.json", index)
+    refreshed, failed = refresh_handoffs()
+    print(f"[完成] 已从 {len(entries)} 个项目重建 index.json，刷新 {refreshed} 份 handoff.md。")
+    if failed:
+        print("[提醒] 以下项目缺少可读的 state.json，未刷新接续卡片：")
+        for name in failed:
+            print(f"  - {name}")
+    return EXIT_OK
+
+
+def set_project_private(
+    project_name: str,
+    enabled: bool,
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Private projects are neither indexed nor injected, but still capture."""
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+    previous = False
+    resolved = project_name
+    changed = False
+    try:
+        found = find_project_doc(project_name)
+        if not found:
+            print(f"[失败] 找不到项目「{project_name}」。")
+            return EXIT_ERROR
+        project_dir, doc = found
+        resolved = str(doc.get("name") or project_dir.name)
+        previous = bool(doc.get("private"))
+        changed = previous != bool(enabled)
+        doc["private"] = bool(enabled)
+        doc["updated_at"] = now_iso()
+        atomic_write_json(project_dir / "project.json", doc)
+        state = load_json(project_dir / "state.json", {})
+        if not isinstance(state, dict):
+            state = build_state(resolved, doc.get("groups") or [], [])
+        update_index(resolved, state, project_dir)
+    except Exception as exc:
+        print(f"[失败] 修改私密标记失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+    if record and changed:
+        record_operation(
+            "private",
+            f"把「{resolved}」{'设为私密' if enabled else '取消私密'}",
+            {"name": resolved, "previous": previous},
+        )
+    if not quiet:
+        print(
+            f"[完成] 「{resolved}」已{'设为私密（不索引、不注入）' if enabled else '取消私密'}。"
+        )
+    return EXIT_OK
+
+
+def set_project_alias(
+    project_name: str,
+    alias: str = "",
+    action: str = "list",
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Add, remove or list explicit project aliases.
+
+    Group names remain routable but are not stored in `aliases`; removing an
+    explicit alias therefore stays removed after the next capture/rebuild.
+    """
+    action = (action or "list").lower()
+    if action not in ("add", "remove", "list"):
+        print("[失败] 别名操作只能是 add、remove 或 list。")
+        return EXIT_ERROR
+
+    if action == "list":
+        found = find_project_doc(project_name)
+        if not found:
+            print(f"[失败] 找不到项目「{project_name}」。")
+            return EXIT_ERROR
+        project_dir, doc = found
+        name = str(doc.get("name") or project_dir.name)
+        aliases = [clean_alias(item) for item in doc.get("aliases") or [] if clean_alias(item)]
+        groups = project_group_names(doc)
+        print(f"「{name}」的显式别名：" + ("、".join(aliases) if aliases else "无"))
+        print(f"目录匹配名（仍可精确匹配）：" + ("、".join(groups) if groups else "无"))
+        return EXIT_OK
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    resolved = project_name
+    created_at = ""
+    previous_aliases: list[str] = []
+    added: list[str] = []
+    removed: list[str] = []
+    links_before: dict[str, dict] = {}
+    links_after: dict[str, dict] = {}
+    group_kept = False
+
+    try:
+        matches = find_project_matches(project_name)
+        if not matches:
+            print(f"[失败] 找不到项目「{project_name}」。")
+            return EXIT_ERROR
+        if len(matches) > 1:
+            names = "、".join(
+                str(doc.get("name") or directory.name)
+                for directory, doc in matches
+            )
+            print(f"[失败]「{project_name}」同时匹配多个项目：{names}；请写完整名称。")
+            return EXIT_ERROR
+
+        project_dir, doc = matches[0]
+        resolved = str(doc.get("name") or project_dir.name)
+        created_at = str(doc.get("created_at") or "")
+        previous_aliases = [
+            clean_alias(item) for item in doc.get("aliases") or [] if clean_alias(item)
+        ]
+        current = list(previous_aliases)
+        groups = project_group_names(doc)
+
+        if action == "add":
+            display, error = validate_alias(alias, resolved)
+            if error:
+                print(f"[失败] {error}")
+                return EXIT_ERROR
+            if any(norm_name(item) == norm_name(display) for item in current):
+                print(f"[跳过] 「{resolved}」已经有别名「{display}」。")
+                return EXIT_SKIP
+            if any(norm_name(item) == norm_name(display) for item in groups):
+                print(f"[跳过] 「{display}」已经是「{resolved}」的目录匹配名，无需再加别名。")
+                return EXIT_SKIP
+            owner = name_owner(display, exclude_dir=project_dir)
+            if owner is not None:
+                owner_name = str(owner[1].get("name") or owner[0].name)
+                print(f"[失败] 「{display}」已被项目「{owner_name}」使用。")
+                return EXIT_ERROR
+            current.append(display)
+            added = [display]
+            doc = {**doc, "aliases": current, "updated_at": now_iso()}
+            atomic_write_json(project_dir / "project.json", doc)
+            rebuild_project(project_dir)
+        else:
+            wanted = clean_alias(alias)
+            matched = [
+                item for item in current if norm_name(item) == norm_name(wanted)
+            ]
+            if not matched:
+                if any(norm_name(item) == norm_name(wanted) for item in groups):
+                    print(
+                        f"[失败]「{wanted}」是目录匹配名，不是显式别名；"
+                        f"要移除目录匹配请用 /mem setdir {resolved} --remove <目录>。"
+                    )
+                else:
+                    print(f"[失败]「{resolved}」没有别名「{wanted}」。")
+                return EXIT_ERROR
+            removed_alias = matched[0]
+            group_kept = any(
+                norm_name(item) == norm_name(removed_alias) for item in groups
+            )
+
+            links, link_error = load_links_doc()
+            if link_error:
+                print(f"[失败] {link_error}，未改动任何文件。")
+                return EXIT_ERROR
+            for sid, link in (links.get("links") or {}).items():
+                if not isinstance(link, dict):
+                    continue
+                if norm_name(link.get("project")) != norm_name(removed_alias):
+                    continue
+                if not link_targets_project(link, project_dir, doc):
+                    continue
+                links_before[str(sid)] = dict(link)
+                link["project"] = resolved
+                links_after[str(sid)] = {"project": resolved}
+            current = [
+                item for item in current if norm_name(item) != norm_name(removed_alias)
+            ]
+            if links_before:
+                write_links_doc(links)
+            doc = {**doc, "aliases": current, "updated_at": now_iso()}
+            atomic_write_json(project_dir / "project.json", doc)
+            rebuild_project(project_dir)
+            removed = [removed_alias]
+    except Exception as exc:
+        print(f"[失败] 修改别名失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if record and (added or removed):
+        record_operation(
+            "alias",
+            (
+                f"给「{resolved}」添加别名「{added[0]}」"
+                if added
+                else f"删除「{resolved}」的别名「{removed[0]}」"
+            ),
+            {
+                "name": resolved,
+                "created_at": created_at,
+                "previous_aliases": previous_aliases,
+                "added": added,
+                "removed": removed,
+                "links_before": links_before,
+                "links_after": links_after,
+            },
+        )
+
+    if not quiet:
+        if added:
+            print(f"[完成] 已给「{resolved}」添加别名「{added[0]}」。")
+        elif removed:
+            print(f"[完成] 已删除「{resolved}」的别名「{removed[0]}」。")
+            if group_kept:
+                print(
+                    f"  [提示]「{removed[0]}」仍是目录匹配名，仍可用于精确匹配；"
+                    "要移除目录路由请用 /mem setdir。"
+                )
+            if links_before:
+                print(f"  已把 {len(links_before)} 条旧关联改回规范名「{resolved}」。")
+    return EXIT_OK
+
+
+def normalize_workspace_input(
+    directory: str,
+    allow_broad: bool = False,
+) -> tuple[str, str, str]:
+    """Return (normalized path, error, warning) for a setdir argument."""
+    raw = str(directory or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return "", "目录不能为空。", ""
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    if not os.path.isabs(expanded):
+        return "", "请写绝对路径，例如 C:\\work\\示例项目。", ""
+    normalized = normalize_file_path(os.path.normpath(expanded))
+    key = norm_path(normalized)
+    if not allow_broad:
+        if is_broad_workspace(normalized):
+            return (
+                "",
+                "这个目录太宽（盘符根目录、用户主目录或记忆数据目录的上级），"
+                "不能作为项目目录。",
+                "",
+            )
+        data_root = norm_path(str(DATA_DIR))
+        if key == data_root or key.startswith(data_root + "/"):
+            return "", "不能把记忆数据目录本身设为项目目录。", ""
+    if os.path.isfile(normalized):
+        return "", "这是一个文件，不是目录。", ""
+    warning = "" if os.path.isdir(normalized) else "目录当前不存在，已按原样保存。"
+    return normalized, "", warning
+
+
+def dedupe_workspaces(values) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for value in values or []:
+        text = str(value or "").strip()
+        key = norm_path(text)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+    return result
+
+
+def workspace_owner(workspace: str, exclude_dir: Path):
+    """Another project that already matches this exact directory."""
+    wanted = norm_path(workspace)
+    if not wanted:
+        return None
+    for project_dir, doc in iter_project_docs():
+        if project_dir == exclude_dir:
+            continue
+        for group in doc.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            current = norm_path(group.get("workspace") or "")
+            if current and current == wanted:
+                return project_dir, doc
+    return None
+
+
+def _resolve_single_project(project_name: str):
+    matches = find_project_matches(project_name)
+    if not matches:
+        return None, "", f"找不到项目「{project_name}」。"
+    if len(matches) > 1:
+        names = "、".join(
+            str(doc.get("name") or directory.name) for directory, doc in matches
+        )
+        return None, "", f"「{project_name}」同时匹配多个项目：{names}；请写完整名称。"
+    project_dir, doc = matches[0]
+    return (project_dir, doc), str(doc.get("name") or project_dir.name), ""
+
+
+def _write_project_workspaces(
+    project_dir: Path,
+    doc: dict,
+    groups: list[dict],
+    optouts: list[str],
+) -> None:
+    doc = {**doc, "groups": groups, "updated_at": now_iso()}
+    cleaned_optouts = dedupe_workspaces(optouts)
+    if cleaned_optouts:
+        doc["workspace_optouts"] = cleaned_optouts
+    else:
+        doc.pop("workspace_optouts", None)
+    atomic_write_json(project_dir / "project.json", doc)
+    rebuild_project(project_dir)
+
+
+def set_project_dir(
+    project_name: str,
+    directory: str = "",
+    mode: str = "add",
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """List or change the folders that route sessions to a project.
+
+    Removing a folder also records it in `workspace_optouts`, otherwise the
+    next capture would learn the same cwd back from the session.
+    """
+    mode = (mode or "add").lower()
+    if mode not in ("add", "replace", "remove", "clear", "list"):
+        print("[失败] 目录操作只能是 add、replace、remove、clear 或 list。")
+        return EXIT_ERROR
+
+    resolved = project_name
+    created_at = ""
+    previous_groups: list[dict] = []
+    previous_optouts: list[str] = []
+    added_group_ids: list[str] = []
+    removed_groups: list[dict] = []
+    added_optouts: list[str] = []
+    removed_optouts: list[str] = []
+
+    if mode == "list":
+        resolved_matches = _resolve_single_project(project_name)
+        if resolved_matches[0] is None:
+            print(f"[失败] {resolved_matches[2]}")
+            return EXIT_ERROR
+        (project_dir, doc) = resolved_matches[0]
+        resolved = resolved_matches[1]
+        groups = [
+            group
+            for group in ensure_group_ids(doc.get("groups") or [], resolved)
+            if group.get("workspace")
+        ]
+        print(f"「{resolved}」的目录匹配：")
+        if not groups:
+            print("  无（只按项目名、别名、目录匹配名和会话关联匹配）")
+        for group in groups:
+            workspace = str(group.get("workspace") or "")
+            label = str(group.get("name") or resolved)
+            suffix = "  [太宽，匹配时忽略]" if is_broad_workspace(workspace) else ""
+            print(f"  - {workspace}（名称：{label}）{suffix}")
+        optouts = dedupe_workspaces(doc.get("workspace_optouts") or [])
+        print("已排除的目录（自动捕获不会重新学习）：" + ("、".join(optouts) if optouts else "无"))
+        return EXIT_OK
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    try:
+        found = _resolve_single_project(project_name)
+        if found[0] is None:
+            print(f"[失败] {found[2]}")
+            return EXIT_ERROR
+        project_dir, doc = found[0]
+        resolved = found[1]
+        created_at = str(doc.get("created_at") or "")
+        groups = ensure_group_ids(
+            [dict(group) for group in doc.get("groups") or [] if isinstance(group, dict)],
+            resolved,
+        )
+        previous_groups = [dict(group) for group in groups]
+        optouts = dedupe_workspaces(doc.get("workspace_optouts") or [])
+        previous_optouts = list(optouts)
+
+        workspace = ""
+        if mode in ("add", "replace", "remove"):
+            workspace, error, warning = normalize_workspace_input(
+                directory, allow_broad=(mode == "remove")
+            )
+            if error:
+                print(f"[失败] {error}")
+                return EXIT_ERROR
+            if warning and not quiet:
+                print(f"[提示] {warning}")
+            if mode in ("add", "replace"):
+                owner = workspace_owner(workspace, exclude_dir=project_dir)
+                if owner is not None:
+                    owner_name = str(owner[1].get("name") or owner[0].name)
+                    print(f"[失败] 目录「{workspace}」已属于项目「{owner_name}」。")
+                    return EXIT_ERROR
+
+        if mode == "add":
+            key = norm_path(workspace)
+            if any(norm_path(group.get("workspace") or "") == key for group in groups):
+                print(f"[跳过] 「{resolved}」已经匹配目录「{workspace}」。")
+                return EXIT_SKIP
+            group = {"id": uuid.uuid4().hex, "name": resolved, "workspace": workspace}
+            groups.append(group)
+            added_group_ids = [group["id"]]
+            removed_optouts = [
+                item
+                for item in optouts
+                if norm_path(item) == key
+                or key.startswith(norm_path(item) + "/")
+                or norm_path(item).startswith(key + "/")
+            ]
+            optouts = [item for item in optouts if item not in removed_optouts]
+        elif mode == "replace":
+            key = norm_path(workspace)
+            workspace_groups = [
+                group for group in groups if group.get("workspace")
+            ]
+            if (
+                len(workspace_groups) == 1
+                and norm_path(workspace_groups[0].get("workspace") or "") == key
+            ):
+                print(f"[跳过] 「{resolved}」已经只匹配目录「{workspace}」。")
+                return EXIT_SKIP
+            removed_groups = [dict(group) for group in workspace_groups]
+            groups = [group for group in groups if not group.get("workspace")]
+            group = {"id": uuid.uuid4().hex, "name": resolved, "workspace": workspace}
+            groups.append(group)
+            added_group_ids = [group["id"]]
+            for old in removed_groups:
+                old_key = norm_path(old.get("workspace") or "")
+                if old_key and old_key != key:
+                    optouts.append(str(old.get("workspace") or ""))
+            removed_optouts = [
+                item
+                for item in optouts
+                if norm_path(item) == key
+                or key.startswith(norm_path(item) + "/")
+                or norm_path(item).startswith(key + "/")
+            ]
+            optouts = [item for item in optouts if item not in removed_optouts]
+        elif mode == "remove":
+            key = norm_path(workspace)
+            matched = [
+                group for group in groups if norm_path(group.get("workspace") or "") == key
+            ]
+            if not matched:
+                print(f"[跳过] 「{resolved}」没有匹配目录「{workspace}」。")
+                return EXIT_SKIP
+            removed_groups = [dict(group) for group in matched]
+            groups = [
+                group for group in groups if norm_path(group.get("workspace") or "") != key
+            ]
+            if not is_broad_workspace(workspace):
+                optouts.append(workspace)
+        else:  # clear
+            matched = [group for group in groups if group.get("workspace")]
+            if not matched:
+                print(f"[跳过] 「{resolved}」没有目录匹配。")
+                return EXIT_SKIP
+            removed_groups = [dict(group) for group in matched]
+            for group in matched:
+                old = str(group.get("workspace") or "")
+                if old and not is_broad_workspace(old):
+                    optouts.append(old)
+            groups = [group for group in groups if not group.get("workspace")]
+
+        cleaned_optouts = dedupe_workspaces(optouts)
+        added_optouts = [
+            item
+            for item in cleaned_optouts
+            if not any(norm_path(old) == norm_path(item) for old in previous_optouts)
+        ]
+        removed_optouts = [
+            item
+            for item in previous_optouts
+            if not any(norm_path(old) == norm_path(item) for old in cleaned_optouts)
+        ]
+        _write_project_workspaces(project_dir, doc, groups, cleaned_optouts)
+    except Exception as exc:
+        print(f"[失败] 修改目录失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    summary = ""
+    if mode == "add":
+        summary = f"给「{resolved}」增加目录「{workspace}」"
+    elif mode == "replace":
+        summary = f"把「{resolved}」的目录改为「{workspace}」"
+    elif mode == "remove":
+        summary = f"从「{resolved}」移除目录「{workspace}」"
+    else:
+        summary = f"清空「{resolved}」的目录匹配"
+    if record:
+        record_operation(
+            "setdir",
+            summary,
+            {
+                "name": resolved,
+                "created_at": created_at,
+                "previous_groups": previous_groups,
+                "previous_optouts": previous_optouts,
+                "added_group_ids": added_group_ids,
+                "removed_groups": removed_groups,
+                "added_optouts": added_optouts,
+                "removed_optouts": removed_optouts,
+            },
+        )
+
+    if not quiet:
+        print(f"[完成] {summary}。")
+        if mode in ("add", "replace"):
+            print(f"  以后在「{workspace}」下新建的会话会自动归到「{resolved}」。")
+        if mode in ("remove", "clear"):
+            print("  已把移除的目录加入排除列表，自动捕获不会重新学习。")
+        print("  /mem undo 可撤回。")
+    return EXIT_OK
+
+
+def set_project_manual(
+    project_name: str,
+    action: str = "show",
+    text: str = "",
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Show or edit the hand-written MANUAL block in a project's brief.md.
+
+    The AUTO sections are generated; only the MANUAL block is user-owned. Set
+    and append require text, clear restores the built-in placeholder. Every
+    write is undoable, and undo refuses to overwrite a later manual edit.
+    """
+    aliases = {
+        "show": "show",
+        "list": "show",
+        "view": "show",
+        "set": "set",
+        "replace": "set",
+        "append": "append",
+        "add": "append",
+        "clear": "clear",
+        "reset": "clear",
+    }
+    wanted_action = (action or "show").lower()
+    if wanted_action not in aliases:
+        print("[失败] 手写备注操作只能是 show、set、append 或 clear。")
+        return EXIT_ERROR
+    action = aliases[wanted_action]
+
+    if action == "show":
+        found = _resolve_single_project(project_name)
+        if found[0] is None:
+            print(f"[失败] {found[2]}")
+            return EXIT_ERROR
+        project_dir, _doc = found[0]
+        resolved = found[1]
+        current = read_manual(project_dir / "brief.md")
+        print(f"「{resolved}」的手写备注（brief.md 的 MANUAL 区）：")
+        if not current or current.strip() == DEFAULT_MANUAL.strip():
+            print("  （暂无手写内容，档案里显示默认提示）")
+        else:
+            print(current)
+        print(f"  文件：{project_dir / 'brief.md'}")
+        return EXIT_OK
+
+    clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if action in ("set", "append") and not clean:
+        print("[失败] 手写内容不能为空；要清空请用 --clear。")
+        return EXIT_ERROR
+    error = _manual_error(clean)
+    if error:
+        print(f"[失败] {error}")
+        return EXIT_ERROR
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    resolved = project_name
+    created_at = ""
+    previous_manual = ""
+    new_manual = ""
+    try:
+        found = _resolve_single_project(project_name)
+        if found[0] is None:
+            print(f"[失败] {found[2]}")
+            return EXIT_ERROR
+        project_dir, doc = found[0]
+        resolved = found[1]
+        created_at = str(doc.get("created_at") or "")
+        brief_path = project_dir / "brief.md"
+        previous_manual = read_manual(brief_path)
+
+        if action == "set":
+            target = clean
+        elif action == "append":
+            base = (
+                ""
+                if not previous_manual
+                or previous_manual.strip() == DEFAULT_MANUAL.strip()
+                else previous_manual
+            )
+            target = f"{base}\n\n{clean}".strip() if base else clean
+        else:
+            target = ""
+        error = _manual_error(target)
+        if error:
+            print(f"[失败] {error}")
+            return EXIT_ERROR
+        if target.strip() == previous_manual.strip():
+            print(f"[跳过] 「{resolved}」的手写备注没有变化。")
+            return EXIT_SKIP
+
+        write_manual(brief_path, target)
+        rebuild_project(project_dir)
+        new_manual = read_manual(brief_path)
+    except Exception as exc:
+        print(f"[失败] 修改手写备注失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    summary = f"修改「{resolved}」的手写备注"
+    if record:
+        record_operation(
+            "manual",
+            summary,
+            {
+                "name": resolved,
+                "created_at": created_at,
+                "previous_manual": previous_manual,
+                "new_manual": new_manual,
+            },
+        )
+    if not quiet:
+        print(f"[完成] {summary}。")
+        print("  内容写在 brief.md 的 MANUAL 区，重新生成档案时保留。")
+        print("  /mem undo 可撤回。")
+    return EXIT_OK
+
+
+def _same_directory(first: Path, second: Path) -> bool:
+    try:
+        return os.path.samefile(str(first), str(second))
+    except OSError:
+        return os.path.normcase(os.path.realpath(str(first))) == os.path.normcase(
+            os.path.realpath(str(second))
+        )
+
+
+def name_owner_excluding(text: str, excluded_dirs: set[Path]):
+    wanted = norm_name(text)
+    if not wanted:
+        return None
+    for project_dir, doc in iter_project_docs():
+        if project_dir in excluded_dirs:
+            continue
+        if wanted in project_name_claims(project_dir, doc):
+            return project_dir, doc
+    return None
+
+
+def workspace_owner_excluding(workspace: str, excluded_dirs: set[Path]):
+    wanted = norm_path(workspace)
+    if not wanted:
+        return None
+    for project_dir, doc in iter_project_docs():
+        if project_dir in excluded_dirs:
+            continue
+        for group in doc.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            if norm_path(group.get("workspace") or "") == wanted:
+                return project_dir, doc
+    return None
+
+
+def merge_backup_destination(source_name: str) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = DATA_DIR / "backups" / "merged" / f"{stamp}-{safe_name(source_name)}"
+    candidate = base
+    counter = 2
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    candidate.parent.mkdir(parents=True, exist_ok=True)
+    return candidate
+
+
+def _data_relative(value: str) -> Path | None:
+    """Resolve a payload path that must stay inside the memory data folder."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    if path.is_absolute():
+        return None
+    root = DATA_DIR.resolve()
+    resolved = (DATA_DIR / path).resolve()
+    if resolved == root or root not in resolved.parents:
+        return None
+    return resolved
+
+
+def merge_projects(
+    source_name: str,
+    target_name: str,
+    yes: bool = False,
+    include_archived: bool = False,
+    allow_private: bool = False,
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Merge one project into another, archiving the source under backups/.
+
+    Without `yes` this only previews and returns EXIT_SKIP, like forget. The
+    whole operation holds the capture lock once and never calls another
+    lock-taking command. Sessions already owned by the target win; sessions
+    held by a third project are excluded. The source folder itself is moved to
+    backups/merged/ as the commit point, which also makes undo possible.
+    """
+    def say(text: str) -> None:
+        if not quiet:
+            print(text)
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        say("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    payload: dict | None = None
+    summary = ""
+    try:
+        source_found = _resolve_single_project(source_name)
+        target_found = _resolve_single_project(target_name)
+        if source_found[0] is None:
+            say(f"[失败] {source_found[2]}")
+            return EXIT_ERROR
+        if target_found[0] is None:
+            say(f"[失败] {target_found[2]}")
+            return EXIT_ERROR
+        source_dir, source_doc = source_found[0]
+        target_dir, target_doc = target_found[0]
+        source_resolved = source_found[1]
+        target_resolved = target_found[1]
+
+        if _same_directory(source_dir, target_dir):
+            say("[失败] 源项目和目标项目是同一个项目，不能合并。")
+            return EXIT_ERROR
+        if is_archived(target_doc):
+            say(
+                f"[失败] 目标项目「{target_resolved}」已归档；"
+                f"先 /mem archive {target_resolved} off 再合并。"
+            )
+            return EXIT_ERROR
+        if is_archived(source_doc) and not include_archived:
+            say(
+                f"[失败] 源项目「{source_resolved}」已归档；"
+                "确认要合并请加 --include-archived。"
+            )
+            return EXIT_ERROR
+        if (
+            bool(source_doc.get("private"))
+            and not bool(target_doc.get("private"))
+            and not allow_private
+        ):
+            say(
+                f"[失败] 源项目「{source_resolved}」是私密的，目标是公开项目；"
+                "确认要合并请加 --allow-private。"
+            )
+            return EXIT_ERROR
+
+        links, link_error = load_links_doc()
+        if link_error:
+            say(f"[失败] {link_error}，未改动任何文件。")
+            return EXIT_ERROR
+
+        now = now_iso()
+        source_removed_ids = {
+            path.stem
+            for path in (source_dir / "removed").glob("*.json")
+            if path.is_file()
+        }
+        source_ids = {
+            str(item) for item in source_doc.get("session_ids") or [] if str(item)
+        }
+        source_ids.update(
+            path.stem
+            for path in (source_dir / "sessions").glob("*.json")
+            if path.is_file()
+        )
+        archived_links = (
+            source_doc.get("archived_links")
+            if isinstance(source_doc.get("archived_links"), dict)
+            else {}
+        )
+        source_ids.update(str(item) for item in archived_links)
+        source_ids -= source_removed_ids
+
+        target_ids = {
+            str(item) for item in target_doc.get("session_ids") or [] if str(item)
+        }
+        target_ids.update(
+            path.stem
+            for path in (target_dir / "sessions").glob("*.json")
+            if path.is_file()
+        )
+        target_previous_ids = [
+            str(item) for item in target_doc.get("session_ids") or [] if str(item)
+        ]
+
+        copy_new: list[str] = []
+        copy_fill: list[str] = []
+        duplicate: list[str] = []
+        doc_only: list[str] = []
+        foreign: list[str] = []
+        for sid in sorted(source_ids):
+            source_archive = source_dir / "sessions" / f"{sid}.json"
+            target_archive = target_dir / "sessions" / f"{sid}.json"
+            if sid in target_ids:
+                duplicate.append(sid)
+                if source_archive.is_file() and not target_archive.is_file():
+                    copy_fill.append(sid)
+                continue
+            owners = [
+                project_dir
+                for project_dir, _doc in projects_holding_session(sid)
+                if project_dir != source_dir and project_dir != target_dir
+            ]
+            linked = links["links"].get(sid)
+            if isinstance(linked, dict) and linked.get("project"):
+                linked_owner = find_project_doc(str(linked.get("project")))
+                if (
+                    linked_owner is not None
+                    and linked_owner[0] != source_dir
+                    and linked_owner[0] != target_dir
+                ):
+                    owners.append(linked_owner[0])
+            if owners:
+                foreign.append(sid)
+            elif source_archive.is_file():
+                copy_new.append(sid)
+            else:
+                doc_only.append(sid)
+
+        merged_ids = list(
+            dict.fromkeys(copy_new + copy_fill + duplicate + doc_only)
+        )
+        copied_file_ids = list(dict.fromkeys(copy_new + copy_fill))
+        target_added_ids = [
+            sid
+            for sid in dict.fromkeys(copy_new + doc_only)
+            if sid not in target_previous_ids
+        ]
+
+        target_aliases = [
+            clean_alias(item)
+            for item in target_doc.get("aliases") or []
+            if clean_alias(item)
+        ]
+        target_alias_keys = {norm_name(item) for item in target_aliases}
+        added_aliases: list[str] = []
+        skipped_aliases: list[str] = []
+        excluded_dirs = {source_dir, target_dir}
+        for candidate in [source_resolved] + [
+            clean_alias(item)
+            for item in source_doc.get("aliases") or []
+            if clean_alias(item)
+        ]:
+            alias, error = validate_alias(candidate, target_resolved)
+            if error:
+                skipped_aliases.append(f"{candidate}（{error}）")
+                continue
+            key = norm_name(alias)
+            if key in target_alias_keys or key in {
+                norm_name(label) for label in project_group_names(target_doc)
+            }:
+                continue
+            owner = name_owner_excluding(alias, excluded_dirs)
+            if owner is not None:
+                owner_name = str(owner[1].get("name") or owner[0].name)
+                skipped_aliases.append(f"{alias}（已被「{owner_name}」使用）")
+                continue
+            target_aliases.append(alias)
+            target_alias_keys.add(key)
+            added_aliases.append(alias)
+
+        target_groups = ensure_group_ids(
+            [
+                dict(group)
+                for group in target_doc.get("groups") or []
+                if isinstance(group, dict)
+            ],
+            target_resolved,
+        )
+        source_groups = ensure_group_ids(
+            [
+                dict(group)
+                for group in source_doc.get("groups") or []
+                if isinstance(group, dict)
+            ],
+            source_resolved,
+        )
+        group_keys = {
+            (
+                str(group.get("name") or target_resolved),
+                norm_path(group.get("workspace") or ""),
+            )
+            for group in target_groups
+        }
+        group_ids = {str(group.get("id") or "") for group in target_groups}
+        added_group_ids: list[str] = []
+        skipped_groups: list[str] = []
+        for group in source_groups:
+            key = (
+                str(group.get("name") or source_resolved),
+                norm_path(group.get("workspace") or ""),
+            )
+            if key in group_keys:
+                continue
+            workspace = str(group.get("workspace") or "")
+            if workspace and workspace_owner_excluding(workspace, excluded_dirs):
+                skipped_groups.append(workspace)
+                continue
+            restored = dict(group)
+            label = str(restored.get("name") or source_resolved)
+            if name_owner_excluding(label, excluded_dirs) is not None:
+                restored["name"] = target_resolved
+            if not restored.get("id") or str(restored["id"]) in group_ids:
+                restored["id"] = uuid.uuid4().hex
+            target_groups.append(restored)
+            group_keys.add(key)
+            group_ids.add(str(restored["id"]))
+            added_group_ids.append(str(restored["id"]))
+
+        target_optouts = dedupe_workspaces(
+            target_doc.get("workspace_optouts") or []
+        )
+        previous_optouts = list(target_optouts)
+        merged_optouts = dedupe_workspaces(
+            target_optouts + list(source_doc.get("workspace_optouts") or [])
+        )
+        added_optouts = [
+            item
+            for item in merged_optouts
+            if not any(norm_path(old) == norm_path(item) for old in previous_optouts)
+        ]
+        removed_optouts = [
+            item
+            for item in previous_optouts
+            if not any(norm_path(old) == norm_path(item) for old in merged_optouts)
+        ]
+
+        new_target_ids = list(target_previous_ids)
+        seen_target_ids = set(target_previous_ids)
+        for sid in merged_ids:
+            if sid not in seen_target_ids:
+                new_target_ids.append(sid)
+                seen_target_ids.add(sid)
+
+        links_before: dict[str, dict] = {}
+        links_added: list[str] = []
+        links_skipped: list[str] = []
+        for sid in merged_ids:
+            old = links["links"].get(sid)
+            if old is None:
+                link = {"project": target_resolved, "at": now}
+                parked = archived_links.get(sid)
+                if isinstance(parked, dict) and parked.get("cwd"):
+                    link["cwd"] = str(parked.get("cwd"))
+                links["links"][sid] = link
+                links_added.append(sid)
+            elif link_targets_project(old, source_dir, source_doc):
+                links_before[sid] = dict(old)
+                rewritten = dict(old)
+                rewritten["project"] = target_resolved
+                rewritten["at"] = now
+                links["links"][sid] = rewritten
+            elif link_targets_project(old, target_dir, target_doc):
+                continue
+            else:
+                links_skipped.append(sid)
+
+        if not yes:
+            say(f"[预览] 合并「{source_resolved}」→「{target_resolved}」（未写入任何文件）")
+            say(f"  源目录：{source_dir}")
+            say(f"  目标目录：{target_dir}")
+            say(
+                f"  会话：复制 {len(copy_new)} 个"
+                f" ｜ 补回档案 {len(copy_fill)} 个"
+                f" ｜ 目标已有 {len(duplicate)} 个"
+                f" ｜ 仅档案条目 {len(doc_only)} 个"
+                f" ｜ 其他项目占用 {len(foreign)} 个（排除）"
+            )
+            if source_removed_ids:
+                say(f"  源项目 removed/ 里的 {len(source_removed_ids)} 条记录随源目录归档。")
+            if added_aliases:
+                say("  新别名：" + "、".join(added_aliases))
+            if skipped_aliases:
+                say("  跳过别名：" + "、".join(skipped_aliases))
+            if added_group_ids:
+                say(f"  并入目录匹配 {len(added_group_ids)} 个")
+            if skipped_groups:
+                say("  跳过目录（已被其他项目使用）：" + "、".join(skipped_groups))
+            if links_skipped:
+                say(f"  {len(links_skipped)} 条会话关联仍指向其他项目，未改动。")
+            say("  源项目会整体移到 backups/merged/，可 /mem undo 恢复。")
+            say("  源项目 brief.md 的手写备注只随源目录保存在备份，不会并入目标。")
+            say("  确认执行请加 --yes。")
+            return EXIT_SKIP
+
+        target_sessions = target_dir / "sessions"
+        target_sessions.mkdir(parents=True, exist_ok=True)
+        for sid in copied_file_ids:
+            source_archive = source_dir / "sessions" / f"{sid}.json"
+            target_archive = target_sessions / f"{sid}.json"
+            if source_archive.is_file() and not target_archive.exists():
+                shutil.copy2(str(source_archive), str(target_archive))
+
+        stashed_removed: list[dict] = []
+        for sid in merged_ids:
+            marker = target_dir / "removed" / f"{sid}.json"
+            if not marker.is_file():
+                continue
+            stashed = stash_archive(marker, f"{target_dir.name}-removed")
+            if stashed is not None:
+                stashed_removed.append(
+                    {
+                        "path": marker.relative_to(DATA_DIR).as_posix(),
+                        "backup": stashed.relative_to(DATA_DIR).as_posix(),
+                    }
+                )
+
+        new_target_doc = {
+            **target_doc,
+            "aliases": target_aliases,
+            "groups": target_groups,
+            "session_ids": new_target_ids,
+            "updated_at": now,
+        }
+        if merged_optouts:
+            new_target_doc["workspace_optouts"] = merged_optouts
+        else:
+            new_target_doc.pop("workspace_optouts", None)
+        atomic_write_json(target_dir / "project.json", new_target_doc)
+        _name, _sessions, target_state = rebuild_project(
+            target_dir, add_ids=target_added_ids
+        )
+
+        if links_before or links_added:
+            write_links_doc(links)
+
+        backup_dir = merge_backup_destination(source_resolved)
+        shutil.move(str(source_dir), str(backup_dir))
+
+        payload = {
+            "source": source_resolved,
+            "target": target_resolved,
+            "source_path": source_dir.relative_to(DATA_DIR).as_posix(),
+            "source_backup": backup_dir.relative_to(DATA_DIR).as_posix(),
+            "target_created_at": str(target_doc.get("created_at") or ""),
+            "target_previous_session_ids": target_previous_ids,
+            "target_added_ids": target_added_ids,
+            "copied_file_ids": copied_file_ids,
+            "previous_aliases": [
+                clean_alias(item)
+                for item in target_doc.get("aliases") or []
+                if clean_alias(item)
+            ],
+            "added_aliases": added_aliases,
+            "added_group_ids": added_group_ids,
+            "previous_optouts": previous_optouts,
+            "added_optouts": added_optouts,
+            "removed_optouts": removed_optouts,
+            "links_before": links_before,
+            "links_added": links_added,
+            "links_skipped": links_skipped,
+            "foreign_sessions": foreign,
+            "stashed_removed": stashed_removed,
+            "skipped_aliases": skipped_aliases,
+            "skipped_groups": skipped_groups,
+        }
+        summary = (
+            f"把「{source_resolved}」合并到「{target_resolved}」"
+            f"（会话 {len(copy_new) + len(copy_fill) + len(doc_only)} 个）"
+        )
+        try:
+            update_index(target_resolved, target_state, target_dir)
+        except Exception as exc:
+            say(f"[提示] 合并已完成，但刷新索引失败：{exc}")
+    except Exception as exc:
+        say(f"[失败] 合并项目失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if record and payload is not None:
+        record_operation("merge", summary, payload)
+    if not quiet:
+        print(f"[完成] {summary}。")
+        if payload:
+            print(
+                f"  复制 {len(copy_new)} 个 ｜ 补回 {len(copy_fill)} 个"
+                f" ｜ 目标已有 {len(duplicate)} 个"
+                f" ｜ 仅档案条目 {len(doc_only)} 个"
+                f" ｜ 其他项目占用 {len(foreign)} 个"
+            )
+            print(f"  源项目已归档到：{DATA_DIR / payload['source_backup']}")
+            print("  源项目的手写备注仅随备份保存，未并入目标。")
+            if payload["added_aliases"]:
+                print("  新别名：" + "、".join(payload["added_aliases"]))
+            if skipped_aliases:
+                print("  跳过别名：" + "、".join(skipped_aliases))
+            if skipped_groups:
+                print("  跳过目录：" + "、".join(skipped_groups))
+        print("  /mem undo 可撤回。")
+    return EXIT_OK
+
+
+def forget_project(
+    project_name: str,
+    yes: bool = False,
+    record: bool = True,
+) -> int:
+    """Remove a project archive without touching the original transcripts.
+
+    The archive is moved under backups/deleted/ so `undo` can bring it back.
+    Requires `--yes`: without it this only prints what would happen and
+    returns the skip code, so the plugin can ask the person first.
+    """
+    found = find_project_doc(project_name)
+    if not found:
+        print(f"[失败] 找不到项目「{project_name}」。")
+        return EXIT_ERROR
+    project_dir, doc = found
+    name = str(doc.get("name") or project_dir.name)
+    sessions = load_project_sessions(project_dir)
+    removed = len(list((project_dir / "removed").glob("*.json"))) if (project_dir / "removed").is_dir() else 0
+    tag = "[执行]" if yes else "[预览]"
+    verb = "正在移入备份" if yes else "将移入备份"
+    print(f"{tag} {verb}：项目「{name}」的档案目录 {project_dir}")
+    print(
+        f"  会话 {len(sessions)} 个 ｜ removed 档案 {removed} 个 ｜ "
+        "原始 transcript 不受影响。"
+    )
+    if not yes:
+        print("  未改动任何文件；确认后加 --yes 再执行（会先移入 backups/deleted/）。")
+        return EXIT_SKIP
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+    backup: Path | None = None
+    links_captured: dict = {}
+    try:
+        found = find_project_doc(name)
+        if not found:
+            print(f"[跳过] 项目「{name}」已经被删除。")
+            return EXIT_SKIP
+        project_dir, _doc = found
+        backup = _deleted_backup_dir(name)
+        shutil.move(str(project_dir), str(backup))
+        links, link_error = load_links_doc()
+        if not link_error:
+            links_captured = {
+                sid: link
+                for sid, link in (links.get("links") or {}).items()
+                if link_targets_project(link, project_dir, _doc)
+            }
+            links["links"] = {
+                sid: link
+                for sid, link in (links.get("links") or {}).items()
+                if sid not in links_captured
+            }
+            write_links_doc(links)
+        atomic_write_json(
+            backup.parent / f"{backup.name}.json",
+            {
+                "name": name,
+                "deleted_at": now_iso(),
+                "backup": str(backup),
+                "links": links_captured,
+            },
+        )
+        reindex_projects()
+    except Exception as exc:
+        print(f"[失败] 删除项目失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if record and backup is not None:
+        record_operation(
+            "forget",
+            f"删除项目「{name}」（已备份）",
+            {
+                "name": name,
+                "backup": str(backup),
+                "links": links_captured,
+            },
+        )
+    print(f"[完成] 已把项目「{name}」移入备份：{backup}")
+    print("  原始 transcript 未动；/mem undo 可以放回。")
+    return EXIT_OK
+
+
+def rename_project(
+    old_name: str,
+    new_name: str,
+    quiet: bool = False,
+    record: bool = True,
+) -> int:
+    """Rename a project, move its folder and keep the old name as an alias.
+
+    The old name is resolved through aliases first, so `rename 记忆 新名字`
+    works when `记忆` is only an alias. Every check runs under the capture lock;
+    links are rewritten by the canonical old display name, not the query text.
+    """
+    cleaned, error = validate_project_name(new_name)
+    if error:
+        print(f"[失败] {error}")
+        return EXIT_ERROR
+    new_name = cleaned
+    query = (old_name or "").strip()
+    if not query:
+        print("[失败] 旧项目名不能为空。")
+        return EXIT_ERROR
+
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    old_display = ""
+    previous_aliases: list[str] = []
+    old_path = new_path = ""
+    kept_alias = False
+    changed_links: list[str] = []
+    created_at = ""
+    session_count = 0
+    link_warning = ""
+    rebuild_warning = ""
+
+    try:
+        matches = find_project_matches(query)
+        if not matches:
+            print(f"[失败] 找不到项目「{query}」。")
+            return EXIT_ERROR
+        if len(matches) > 1:
+            names = "、".join(
+                str(doc.get("name") or directory.name)
+                for directory, doc in matches
+            )
+            print(f"[失败] 「{query}」同时匹配多个项目：{names}；请用完整名称。")
+            return EXIT_ERROR
+
+        project_dir, doc = matches[0]
+        old_display = str(doc.get("name") or project_dir.name)
+        previous_aliases = [
+            str(alias) for alias in doc.get("aliases") or [] if alias
+        ]
+        created_at = str(doc.get("created_at") or "")
+        if old_display == new_name:
+            print(f"[跳过] 项目已经叫「{new_name}」。")
+            return EXIT_SKIP
+
+        for other_dir, other_doc in find_project_matches(new_name):
+            if other_dir != project_dir:
+                other_name = str(other_doc.get("name") or other_dir.name)
+                print(f"[失败] 名称「{new_name}」已被项目「{other_name}」占用。")
+                return EXIT_ERROR
+
+        old_dir = project_dir
+        new_dir = DATA_DIR / "projects" / safe_name(new_name)
+        exact_same = str(old_dir) == str(new_dir)
+        case_only = os.path.normcase(str(old_dir)) == os.path.normcase(str(new_dir))
+        if not exact_same and not case_only and os.path.lexists(str(new_dir)):
+            print(f"[失败] 项目目录已存在，未改动：{new_dir}")
+            return EXIT_ERROR
+
+        aliases = [
+            alias
+            for alias in previous_aliases
+            if norm_name(alias) != norm_name(new_name)
+        ]
+        alias_owner = any(
+            other_dir != project_dir
+            and norm_name(old_display)
+            in {
+                norm_name(other_doc.get("name")),
+                *(norm_name(alias) for alias in other_doc.get("aliases") or []),
+            }
+            for other_dir, other_doc in iter_project_docs()
+        )
+        if norm_name(old_display) != norm_name(new_name) and not alias_owner:
+            if all(norm_name(alias) != norm_name(old_display) for alias in aliases):
+                aliases.append(old_display)
+                kept_alias = True
+
+        old_names = {
+            norm_name(old_display),
+            *(norm_name(alias) for alias in previous_aliases),
+        }
+        old_names.discard("")
+        old_path = old_dir.relative_to(DATA_DIR).as_posix()
+        new_path = new_dir.relative_to(DATA_DIR).as_posix()
+        session_count = len(load_project_sessions(old_dir))
+
+        if not exact_same:
+            try:
+                move_project_dir(old_dir, new_dir)
+            except Exception as exc:
+                print(f"[失败] 移动项目目录失败：{exc}")
+                return EXIT_ERROR
+
+        doc = {
+            **doc,
+            "version": VERSION,
+            "name": new_name,
+            "aliases": aliases,
+            "updated_at": now_iso(),
+        }
+        archived_links = doc.get("archived_links")
+        if isinstance(archived_links, dict):
+            for link in archived_links.values():
+                if isinstance(link, dict) and norm_name(link.get("project")) in old_names:
+                    link["project"] = new_name
+        atomic_write_json(new_dir / "project.json", doc)
+
+        links, link_error = load_links_doc()
+        if link_error:
+            link_warning = link_error
+        else:
+            for sid, link in (links.get("links") or {}).items():
+                if isinstance(link, dict) and norm_name(link.get("project")) in old_names:
+                    link["project"] = new_name
+                    changed_links.append(str(sid))
+            if changed_links:
+                try:
+                    write_links_doc(links)
+                except Exception as exc:
+                    link_warning = f"links.json 未更新：{exc}"
+
+        try:
+            rebuild_project(new_dir)
+        except Exception as exc:
+            rebuild_warning = str(exc)
+    finally:
+        release_capture_lock(lock)
+
+    summary = (
+        f"把「{old_display}」改名为「{new_name}」"
+        + ("（旧名保留为别名）" if kept_alias else "")
+    )
+    if record:
+        record_operation(
+            "rename",
+            summary,
+            {
+                "old": old_display,
+                "new": new_name,
+                "old_path": old_path,
+                "new_path": new_path,
+                "previous_aliases": previous_aliases,
+                "created_at": created_at,
+                "links": changed_links,
+            },
+        )
+
+    if quiet:
+        return EXIT_OK
+    print(f"[完成] {summary}：{DATA_DIR / new_path}")
+    print(f"  会话 {session_count} 个 ｜ 链接更新 {len(changed_links)} 条")
+    if kept_alias:
+        print(f"  旧名「{old_display}」仍可用（已保留为别名）。")
+    elif norm_name(old_display) != norm_name(new_name):
+        print(f"  [提示] 旧名「{old_display}」已被其他项目使用，未保留为别名。")
+    if link_warning:
+        print(f"  [提醒] {link_warning}")
+    if rebuild_warning:
+        print(f"  [提醒] 档案已改名，但重建索引/档案失败：{rebuild_warning}")
+        print("         可运行 /mem refresh 或 /mem doctor 检查。")
+    print("  /mem undo 可撤回。")
+    return EXIT_OK
+
+
+def set_project_archived(
+    project_name: str,
+    enabled: bool,
+    quiet: bool = False,
+    record: bool = True,
+    expected_created_at: str = "",
+) -> int:
+    """Archive a project without deleting anything.
+
+    Archived projects stay under projects/, but leave index.json, prompt
+    injection and automatic capture. Their links are parked in project.json as
+    `archived_links` and restored when the archive is turned off.
+    """
+    lock = acquire_capture_lock()
+    if lock is None:
+        print("[跳过] 另一个捕获正在进行，请稍后重试。")
+        return EXIT_SKIP
+
+    enabled = bool(enabled)
+    resolved = project_name
+    previous = False
+    changed = False
+    created_at = ""
+    skipped_links = 0
+    restored_links = 0
+
+    try:
+        found = find_project_doc(project_name)
+        if not found:
+            print(f"[失败] 找不到项目「{project_name}」。")
+            return EXIT_ERROR
+        project_dir, doc = found
+        resolved = str(doc.get("name") or project_dir.name)
+        previous = bool(doc.get("archived"))
+        created_at = str(doc.get("created_at") or "")
+        if expected_created_at and created_at != expected_created_at:
+            print("[失败] 项目已被重新创建，未改动。")
+            return EXIT_ERROR
+        changed = previous != enabled
+        if not changed:
+            if not quiet:
+                state_label = "已经归档" if enabled else "没有归档"
+                print(f"[跳过] 项目「{resolved}」{state_label}。")
+            return EXIT_SKIP
+
+        links, link_error = load_links_doc()
+        if link_error:
+            print(f"[失败] {link_error}，未改动任何文件。")
+            return EXIT_ERROR
+
+        if enabled:
+            captured = {
+                str(sid): link
+                for sid, link in (links.get("links") or {}).items()
+                if link_targets_project(link, project_dir, doc)
+            }
+            doc = {
+                **doc,
+                "archived": True,
+                "archived_at": now_iso(),
+                "archived_links": captured,
+                "updated_at": now_iso(),
+            }
+            # Write the snapshot before removing links: a crash in between
+            # leaves the links recoverable, never lost.
+            atomic_write_json(project_dir / "project.json", doc)
+            if captured:
+                links["links"] = {
+                    sid: link
+                    for sid, link in (links.get("links") or {}).items()
+                    if sid not in captured
+                }
+                try:
+                    write_links_doc(links)
+                except Exception:
+                    doc.pop("archived", None)
+                    doc.pop("archived_at", None)
+                    doc.pop("archived_links", None)
+                    atomic_write_json(project_dir / "project.json", doc)
+                    raise
+            state = load_json(project_dir / "state.json", {})
+            try:
+                update_index(resolved, state if isinstance(state, dict) else {}, project_dir)
+            except Exception as exc:
+                if not quiet:
+                    print(f"[提醒] 已归档，但刷新索引失败：{exc}")
+        else:
+            captured = (
+                doc.get("archived_links")
+                if isinstance(doc.get("archived_links"), dict)
+                else {}
+            )
+            session_ids = {str(item) for item in doc.get("session_ids") or []}
+            for raw_sid, link in captured.items():
+                sid = str(raw_sid)
+                if not isinstance(link, dict):
+                    continue
+                if sid in links["links"]:
+                    continue
+                if session_ids and sid not in session_ids:
+                    skipped_links += 1
+                    continue
+                if (project_dir / "removed" / f"{sid}.json").is_file():
+                    skipped_links += 1
+                    continue
+                links["links"][sid] = link
+                restored_links += 1
+            if restored_links:
+                write_links_doc(links)
+            doc = {
+                key: value
+                for key, value in doc.items()
+                if key not in ("archived", "archived_at", "archived_links")
+            }
+            doc["updated_at"] = now_iso()
+            atomic_write_json(project_dir / "project.json", doc)
+            try:
+                rebuild_project(project_dir)
+            except Exception as exc:
+                if not quiet:
+                    print(f"[提醒] 已取消归档，但重建档案失败：{exc}")
+
+        if record:
+            record_operation(
+                "archive",
+                f"把「{resolved}」{'归档' if enabled else '取消归档'}",
+                {
+                    "name": resolved,
+                    "previous": previous,
+                    "created_at": created_at,
+                },
+            )
+    except Exception as exc:
+        print(f"[失败] {'归档' if enabled else '取消归档'}失败：{exc}")
+        return EXIT_ERROR
+    finally:
+        release_capture_lock(lock)
+
+    if not quiet:
+        if enabled:
+            print(f"[完成] 「{resolved}」已归档：不索引、不注入、不自动捕获。")
+            print(f"  档案仍在：{project_dir}")
+            print(f"  恢复：/mem archive {resolved} off")
+        else:
+            print(f"[完成] 「{resolved}」已取消归档，重新进入索引和自动接续。")
+            if restored_links:
+                print(f"  已放回 {restored_links} 条会话关联。")
+            if skipped_links:
+                print(f"  [提示] {skipped_links} 条关联未放回（会话已移出或已另行关联）。")
+    return EXIT_OK
+
+
+def _dir_size(path: Path) -> int:
+    try:
+        return sum(
+            item.stat().st_size
+            for item in path.rglob("*")
+            if item.is_file()
+        )
+    except OSError:
+        return 0
+
+
+_BACKUP_TIME_RE = re.compile(r"(\d{8}-\d{6})")
+DEFAULT_BACKUP_KEEP = 5
+
+
+def _file_tree_size(path: Path) -> int:
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    return _dir_size(path)
+
+
+def _human_size(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / 1024 / 1024:.2f} MiB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size} B"
+
+
+def _backup_entry_time(path: Path) -> datetime:
+    match = _BACKUP_TIME_RE.search(path.name)
+    if match:
+        try:
+            return datetime.strptime(match.group(1), "%Y%m%d-%H%M%S")
+        except ValueError:
+            pass
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime)
+    except (OSError, ValueError, OverflowError):
+        return datetime.min
+
+
+def _collect_backup_entries(backups: Path) -> tuple[list[dict], list[str]]:
+    """List engine-created backup entries; unknown entries are left untouched.
+
+    Recognized: groups-*, before-*, legacy flat merged-*, notes-*.md,
+    index-before-*.json, merged/<stamp>-*, deleted/<stamp>-* (plus its
+    .json sidecar). Session-archives are intentionally excluded: they are
+    small and pending undo may still need them.
+    """
+    entries: list[dict] = []
+    unknown: list[str] = []
+    if not backups.is_dir():
+        return entries, unknown
+
+    def add(path: Path, family: str) -> None:
+        entry = {
+            "path": path,
+            "label": str(path.relative_to(backups)),
+            "family": family,
+            "time": _backup_entry_time(path),
+            "size": _file_tree_size(path),
+        }
+        if family == "deleted":
+            sidecar = path.parent / f"{path.name}.json"
+            if sidecar.is_file():
+                entry["sidecar"] = sidecar
+                entry["size"] += _file_tree_size(sidecar)
+        entries.append(entry)
+
+    for child in sorted(backups.iterdir(), key=lambda item: item.name):
+        name = child.name
+        if child.is_symlink():
+            unknown.append(name)
+            continue
+        if child.is_dir():
+            if name in ("merged", "deleted"):
+                for sub in sorted(child.iterdir(), key=lambda item: item.name):
+                    if sub.is_dir() and not sub.is_symlink() and _BACKUP_TIME_RE.search(sub.name):
+                        add(sub, "deleted" if name == "deleted" else "merged")
+                    elif sub.is_file() and name == "deleted":
+                        continue
+                    else:
+                        unknown.append(f"{name}/{sub.name}")
+            elif name == "session-archives":
+                continue
+            elif name.startswith(("groups-", "before-")):
+                add(child, "snapshot")
+            elif name.startswith("merged-"):
+                add(child, "merged")
+            else:
+                unknown.append(name)
+        elif child.is_file():
+            if name.startswith(("notes-", "index-before-")):
+                add(child, "file")
+            else:
+                unknown.append(name)
+    return entries, unknown
+
+
+def _iter_json_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_json_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_json_strings(item)
+
+
+def _prune_protected_paths() -> set[str]:
+    """Backup paths that the undo stack or operation log may still need."""
+    docs: list[dict] = list(load_undo_stack())
+    history = history_path()
+    if history.is_file():
+        try:
+            for line in history.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(item, dict):
+                    docs.append(item)
+        except OSError:
+            pass
+
+    backups_root = (DATA_DIR / "backups").resolve()
+    protected: set[str] = set()
+    for doc in docs:
+        for text in _iter_json_strings(doc):
+            raw = text.strip()
+            if not raw:
+                continue
+            try:
+                raw_path = Path(raw)
+                candidates = [raw_path] if raw_path.is_absolute() else [
+                    DATA_DIR / raw,
+                    DATA_DIR / "backups" / raw,
+                ]
+                for candidate in candidates:
+                    resolved = candidate.resolve()
+                    if backups_root in resolved.parents:
+                        protected.add(os.path.normcase(str(resolved)))
+            except (OSError, ValueError, RuntimeError):
+                continue
+    return protected
+
+
+def _entry_is_protected(entry: dict, protected: set[str]) -> bool:
+    try:
+        resolved = os.path.normcase(str(entry["path"].resolve()))
+    except OSError:
+        return True
+    if resolved in protected:
+        return True
+    prefix = resolved + os.sep
+    if any(item.startswith(prefix) for item in protected):
+        return True
+    sidecar = entry.get("sidecar")
+    if sidecar is not None:
+        try:
+            return os.path.normcase(str(sidecar.resolve())) in protected
+        except OSError:
+            return True
+    return False
+
+
+def _plan_backup_prune(keep: int) -> tuple[list[dict], list[dict], list[str], int]:
+    backups = DATA_DIR / "backups"
+    entries, unknown = _collect_backup_entries(backups)
+    entries.sort(key=lambda item: (item["time"], str(item["path"])), reverse=True)
+    protected_paths = _prune_protected_paths()
+    candidates: list[dict] = []
+    protected: list[dict] = []
+    for entry in entries[keep:]:
+        if _entry_is_protected(entry, protected_paths):
+            protected.append(entry)
+        else:
+            candidates.append(entry)
+    return candidates, protected, unknown, len(entries)
+
+
+def _delete_backup_entry(entry: dict) -> bool:
+    path = entry["path"]
+    backups_root = (DATA_DIR / "backups").resolve()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    if resolved == backups_root or backups_root not in resolved.parents or path.is_symlink():
+        return False
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.is_file():
+            path.unlink()
+        else:
+            return False
+    except OSError as exc:
+        print(f"  [提醒] 删除 {entry['label']} 失败：{exc}")
+        return False
+    sidecar = entry.get("sidecar")
+    if sidecar is not None and sidecar.is_file() and not sidecar.is_symlink():
+        try:
+            sidecar.unlink()
+        except OSError as exc:
+            print(f"  [提醒] 删除 {sidecar.name} 失败：{exc}")
+    return True
+
+
+def prune_backups(keep: int = DEFAULT_BACKUP_KEEP, yes: bool = False) -> int:
+    """Preview or remove old entries under backups/ only.
+
+    Projects, brief.md (including MANUAL), sessions and links are never
+    touched. Entries referenced by the undo stack or operation log are kept.
+    """
+    if keep < 1:
+        print("[失败] --keep 至少为 1。")
+        return EXIT_ERROR
+    backups = DATA_DIR / "backups"
+    if not backups.is_dir():
+        print("[完成] 没有 backups 目录，无需清理。")
+        return EXIT_OK
+
+    candidates, protected, unknown, total = _plan_backup_prune(keep)
+
+    if yes:
+        lock = acquire_capture_lock()
+        if lock is None:
+            print("[跳过] 另一个操作正在进行，请稍后重试。")
+            return EXIT_SKIP
+        removed = 0
+        freed = 0
+        failed = 0
+        try:
+            candidates, protected, unknown, total = _plan_backup_prune(keep)
+            protected_paths = _prune_protected_paths()
+            for entry in candidates:
+                if _entry_is_protected(entry, protected_paths):
+                    protected.append(entry)
+                    continue
+                if _delete_backup_entry(entry):
+                    removed += 1
+                    freed += entry["size"]
+                else:
+                    failed += 1
+        finally:
+            release_capture_lock(lock)
+        if removed:
+            print(f"[完成] 已清理 {removed} 份旧备份，释放 {_human_size(freed)}。")
+        else:
+            print(f"[完成] 没有删除任何备份（识别到 {total} 份）。")
+        if failed:
+            print(f"  [提醒] {failed} 份删除失败，已保留。")
+        if protected:
+            print(f"  受撤销或历史引用保护，保留 {len(protected)} 份。")
+        if unknown:
+            print(f"  未识别，保留 {len(unknown)} 项。")
+        return EXIT_OK
+
+    if not candidates:
+        print(
+            f"[完成] 识别到 {total} 份历史备份，没有超过保留数量"
+            f"（保留最近 {keep} 份）。"
+        )
+        if protected:
+            print(f"  受撤销或历史引用保护，保留 {len(protected)} 份。")
+        if unknown:
+            print(f"  未识别，保留 {len(unknown)} 项。")
+        return EXIT_OK
+
+    print(f"备份清理预览（识别到 {total} 份，保留最近 {keep} 份）：")
+    print("  将删除：")
+    for entry in candidates:
+        print(f"    - {entry['label']}  {_human_size(entry['size'])}")
+    if protected:
+        print("  受撤销或历史引用保护（不删）：")
+        for entry in protected:
+            print(f"    - {entry['label']}  {_human_size(entry['size'])}")
+    if unknown:
+        print("  未识别（保留）：")
+        for name in unknown[:5]:
+            print(f"    - {name}")
+        if len(unknown) > 5:
+            print(f"    …另有 {len(unknown) - 5} 项")
+    if any(entry["family"] == "merged" for entry in candidates):
+        print("  注意：merged 备份里可能有源项目的手写备注，删除后无法从目标项目找回。")
+    if any(entry["family"] == "deleted" for entry in candidates):
+        print("  注意：deleted 备份是已删除项目档案的唯一副本。")
+    print(f"  预计释放：{_human_size(sum(entry['size'] for entry in candidates))}")
+    print("  确认执行：/mem doctor --prune --yes")
+    return EXIT_SKIP
+
+
+def doctor(
+    prune: bool = False,
+    yes: bool = False,
+    keep: int = DEFAULT_BACKUP_KEEP,
+) -> int:
+    """Check the data layer and print actionable warnings."""
+    if yes and not prune:
+        print("[失败] --yes 只能配合 --prune 使用。")
+        return EXIT_ERROR
+    if prune:
+        return prune_backups(keep, yes)
+    print("记忆管家 · 诊断")
+    print(f"版本：{VERSION} ｜ 数据目录：{DATA_DIR}")
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    if not DATA_DIR.is_dir():
+        print("[错误] 数据目录不存在。")
+        return EXIT_ERROR
+
+    config = load_json(DATA_DIR / "config.json")
+    if config is None:
+        warnings.append("config.json 缺失或损坏")
+    elif not isinstance(config, dict):
+        problems.append("config.json 不是 JSON 对象")
+
+    links, link_error = load_links_doc()
+    if link_error:
+        problems.append(link_error)
+    else:
+        print(f"links.json：{len(links.get('links') or {})} 条关联")
+
+    index_doc = load_json(DATA_DIR / "index.json")
+    if not isinstance(index_doc, dict) or not isinstance(index_doc.get("projects"), list):
+        warnings.append("index.json 缺失或损坏，下次写入会自动重建")
+    else:
+        print(f"index.json：{len(index_doc.get('projects') or [])} 个项目")
+
+    project_dirs = sorted((DATA_DIR / "projects").glob("*/project.json"))
+    if not project_dirs:
+        warnings.append("还没有任何项目档案")
+    print(f"\n项目档案：{len(project_dirs)} 个")
+    all_names: dict[str, str] = {}
+    visible_names: dict[str, str] = {}
+    for project_json in project_dirs:
+        project_dir = project_json.parent
+        doc = load_json(project_json)
+        if not isinstance(doc, dict):
+            problems.append(f"project.json 损坏：{project_dir.name}")
+            print(f"- [错误] {project_dir.name}：project.json 无法读取")
+            continue
+        name = str(doc.get("name") or project_dir.name)
+        archived = is_archived(doc)
+        all_names[norm_name(name)] = name
+        if not archived and not doc.get("private"):
+            visible_names[norm_name(name)] = name
+        sessions = load_project_sessions(project_dir)
+        state = load_json(project_dir / "state.json", {})
+        groups = doc.get("groups") or []
+        brief = project_dir / "brief.md"
+        handoff = project_dir / "handoff.md"
+        flags = []
+        if doc.get("private"):
+            flags.append("私密")
+        if archived:
+            stored = doc.get("archived_links")
+            stored_count = len(stored) if isinstance(stored, dict) else 0
+            flags.append(f"已归档 ｜ 暂存关联 {stored_count} 条")
+        if not brief.is_file():
+            warnings.append(f"{name} 缺少 brief.md")
+            flags.append("缺 brief")
+        if not handoff.is_file():
+            warnings.append(f"{name} 缺少 handoff.md（新会话注入会退回 brief）")
+            flags.append("缺 handoff")
+        if isinstance(state, dict) and not state.get("goal") and not archived:
+            warnings.append(f"{name} 的目标为空")
+            flags.append("目标为空")
+        if sessions and not archived:
+            latest = sessions[0]
+            latest_at = str(latest.get("last_at") or "")
+            if latest.get("missing_transcript"):
+                warnings.append(f"{name} 的最近会话缺少 transcript")
+            if brief.is_file() and latest_at:
+                try:
+                    latest_dt = datetime.fromisoformat(latest_at.replace("Z", "+00:00"))
+                    if latest_dt.tzinfo is None:
+                        latest_dt = latest_dt.astimezone()
+                    brief_dt = datetime.fromtimestamp(brief.stat().st_mtime).astimezone()
+                    if brief_dt < latest_dt:
+                        warnings.append(
+                            f"{name} 的档案比最近会话旧 {fmt_time(latest_at)}"
+                        )
+                        flags.append("档案滞后")
+                except (OSError, ValueError):
+                    pass
+        print(
+            f"- {name}：会话 {len(sessions)} ｜ 目录 {len(groups)} ｜ "
+            + ("、".join(flags) if flags else "正常")
+        )
+
+    if isinstance(index_doc, dict) and isinstance(index_doc.get("projects"), list):
+        index_names = {
+            norm_name(item.get("name"))
+            for item in index_doc.get("projects") or []
+            if isinstance(item, dict) and item.get("name")
+        }
+        missing_in_index = sorted(
+            visible_names[key] for key in visible_names.keys() - index_names
+        )
+        missing_in_docs = sorted(index_names - all_names.keys())
+        if missing_in_index:
+            warnings.append(
+                "index.json 缺少项目：" + "、".join(missing_in_index)
+                + "（运行 /mem refresh 可重建）"
+            )
+        if missing_in_docs:
+            warnings.append("index.json 指向不存在的项目：" + "、".join(missing_in_docs))
+
+    archived_links: list[str] = []
+    stale_links: list[str] = []
+    if not link_error:
+        for sid, link in (links.get("links") or {}).items():
+            if not isinstance(link, dict):
+                continue
+            target = str(link.get("project") or "")
+            if not target:
+                continue
+            found = find_project_doc(target)
+            if not found:
+                stale_links.append(f"{sid[:8]} → {target}")
+            elif is_archived(found[1]):
+                archived_links.append(f"{sid[:8]} → {target}")
+        if stale_links:
+            warnings.append(
+                f"links.json 有 {len(stale_links)} 条关联指向不存在的项目："
+                + "、".join(stale_links[:3])
+                + (" 等" if len(stale_links) > 3 else "")
+            )
+        if archived_links:
+            warnings.append(
+                f"links.json 有 {len(archived_links)} 条关联指向已归档项目（不会自动捕获）："
+                + "、".join(archived_links[:3])
+                + (" 等" if len(archived_links) > 3 else "")
+            )
+
+    lock_path = DATA_DIR / CAPTURE_LOCK_NAME
+    if lock_path.is_file():
+        owner = load_json(lock_path, {})
+        print(
+            f"\n锁文件：{lock_path.name} ｜ 上次持有者 "
+            f"{owner.get('pid', '?')} ｜ {fmt_time(str(owner.get('created_at') or ''))}"
+        )
+        print("  文件存在不代表被锁；互斥由系统文件锁完成，进程退出即释放。")
+
+    print(
+        f"\n占用：总计 {_dir_size(DATA_DIR) / 1024 / 1024:.2f} MiB ｜ "
+        f"backups {_dir_size(DATA_DIR / 'backups') / 1024 / 1024:.2f} MiB"
+    )
+    if problems:
+        print("\n[错误]")
+        for item in problems:
+            print(f"  - {item}")
+    if warnings:
+        print("\n[提醒]")
+        for item in warnings:
+            print(f"  - {item}")
+    if not problems and not warnings:
+        print("\n[完成] 未发现问题。")
+    elif not problems:
+        print("\n[完成] 没有严重错误；提醒项可按需处理。")
+    return EXIT_ERROR if problems else EXIT_OK
+
+
+def list_projects() -> int:
+    projects, broken = collect_index_entries()
+    projects.sort(key=lambda item: item.get("last_active", ""), reverse=True)
+    archived = [
+        {
+            "name": str(doc.get("name") or project_dir.name),
+            "sessions": len(load_project_sessions(project_dir)),
+            "archived_at": str(doc.get("archived_at") or ""),
+            "links": len(doc.get("archived_links") or {})
+            if isinstance(doc.get("archived_links"), dict)
+            else 0,
+        }
+        for project_dir, doc in iter_project_docs()
+        if is_archived(doc)
+    ]
+    archived.sort(key=lambda item: item["archived_at"], reverse=True)
+
+    if not projects and not archived:
+        print("尚无项目档案。先运行：python scripts\\memory_engine.py init --project <名称>")
+        if broken:
+            print("损坏的项目：" + "、".join(broken))
+        return EXIT_ERROR
+
+    if projects:
+        print(f"{'项目':<20} {'会话':>4}  {'最近活动':<16} 别名")
+        print("-" * 70)
+        for item in projects:
+            print(
+                f"{item.get('name',''):<20} {item.get('sessions',0):>4}  "
+                f"{fmt_date(item.get('last_active','')):<16} "
+                f"{'、'.join(item.get('aliases') or [])}"
+            )
+    else:
+        print("没有进行中的项目。")
+
+    if archived:
+        print("\n已归档（不索引、不注入、不自动捕获）：")
+        for item in archived:
+            print(
+                f"- {item['name']}：会话 {item['sessions']} ｜ "
+                f"归档于 {fmt_date(item['archived_at'])} ｜ "
+                f"暂存关联 {item['links']} 条"
+            )
+        print("  恢复：/mem archive <项目> off")
+
+    if broken:
+        print("\n[提醒] 损坏、未纳入索引的项目：" + "、".join(broken))
+    return 0
+
+
+def list_sessions(project_name: str, current: str = "", limit: int = 20) -> int:
+    """List a project's captured sessions, newest first."""
+    found = find_project_doc(project_name)
+    if not found:
+        names = [
+            str(doc.get("name") or project_dir.name)
+            for project_dir, doc in iter_project_docs()
+        ]
+        print(f"没有找到项目「{project_name}」。现有：" + "、".join(names))
+        return EXIT_ERROR
+
+    project_dir, doc = found
+    name = str(doc.get("name") or project_dir.name)
+    sessions = load_project_sessions(project_dir)
+    sessions.sort(
+        key=lambda item: str(item.get("last_at") or item.get("group_updated_at") or ""),
+        reverse=True,
+    )
+    removed_dir = project_dir / "removed"
+    removed = len(list(removed_dir.glob("*.json"))) if removed_dir.is_dir() else 0
+
+    print(f"{name} · 会话 {len(sessions)} 个")
+    if not sessions:
+        print("  （还没有捕获过会话）")
+    for index, session in enumerate(sessions[: max(1, limit)], 1):
+        sid = str(session.get("session_id") or "")
+        counts = session.get("counts") or {}
+        turns = counts.get("human")
+        if not isinstance(turns, int):
+            turns = human_count(session)
+        title = short(str(session.get("title") or sid[:8] or "未命名"), 60)
+        flags = []
+        if session.get("missing_transcript"):
+            flags.append("缺 transcript")
+        if current and sid == current:
+            flags.append("← 当前")
+        suffix = (" · " + " · ".join(flags)) if flags else ""
+        print(
+            f"  {index:>2}. {fmt_time(str(session.get('last_at') or '')):<16} "
+            f"{turns:>3} 轮  {sid[:8]:<8}  {title}{suffix}"
+        )
+    if len(sessions) > max(1, limit):
+        print(f"  …还有 {len(sessions) - max(1, limit)} 个会话")
+    if removed:
+        print(f"\n已移出：{removed} 个（/mem restore 可放回）")
+    return EXIT_OK
+
+
+def show_project(name: str) -> int:
+    path = DATA_DIR / "projects" / safe_name(name) / "brief.md"
+    if not path.is_file():
+        candidates = []
+        for project_json in (DATA_DIR / "projects").glob("*/project.json"):
+            doc = load_json(project_json) or {}
+            label = doc.get("name") or project_json.parent.name
+            candidates.append(label)
+            if name in (doc.get("aliases") or []):
+                path = project_json.parent / "brief.md"
+                break
+        if not path.is_file():
+            print(f"没有找到项目「{name}」。现有：" + "、".join(candidates))
+            return 1
+    print(path.read_text(encoding="utf-8"))
+    return 0
+
+
+def backup_groups() -> int:
+    src = DATA_DIR / "groups"
+    if not src.is_dir():
+        print(f"[错误] 找不到 {src}")
+        return 1
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dst = DATA_DIR / "backups" / f"groups-{stamp}"
+    counter = 2
+    while dst.exists():
+        dst = DATA_DIR / "backups" / f"groups-{stamp}-{counter}"
+        counter += 1
+    shutil.copytree(src, dst)
+    notes = DATA_DIR / "notes.md"
+    if notes.is_file():
+        shutil.copy2(notes, dst.parent / f"notes-{stamp}.md")
+    print(f"[完成] 已备份到 {dst}")
+    return 0
+
+
+def migrate_all(dry_run: bool) -> int:
+    """Migrate every project named by the current group rules, one by one."""
+    config = load_config()
+    names: list[str] = []
+    for group in discover_groups():
+        name = project_name_for(group, config)
+        if name not in names:
+            names.append(name)
+    if not names:
+        print("[错误] 没有找到可迁移的旧版数据。")
+        return 1
+
+    failed = 0
+    for index, name in enumerate(names, 1):
+        print(f"\n===== [{index}/{len(names)}] {name} =====")
+        if migrate_project(name, dry_run) != 0:
+            failed += 1
+    if failed:
+        print(f"\n[完成] {len(names) - failed}/{len(names)} 个项目成功，{failed} 个失败。")
+        return 1
+    print(f"\n[完成] 已处理 {len(names)} 个项目。")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="记忆管家 · 记忆引擎")
+    sub = parser.add_subparsers(dest="command")
+
+    p_backup = sub.add_parser("backup", help="备份旧版记忆数据到 backups/")
+    p_backup.set_defaults(func=lambda _: backup_groups())
+
+    p_migrate = sub.add_parser("migrate", help="把旧版会话记录/transcript 生成项目档案")
+    target = p_migrate.add_mutually_exclusive_group(required=True)
+    target.add_argument("--project", help="项目名，例如 示例项目")
+    target.add_argument("--all", action="store_true", help="按 config.json 迁移全部项目")
+    p_migrate.add_argument("--dry-run", action="store_true", help="只预览，不写文件")
+    p_migrate.set_defaults(
+        func=lambda a: migrate_all(a.dry_run)
+        if a.all
+        else migrate_project(a.project, a.dry_run)
+    )
+
+    p_capture = sub.add_parser("capture", help="从当前会话的 transcript 更新项目档案")
+    p_capture.add_argument("--session", required=True, help="会话 id")
+    p_capture.add_argument("--project", default="", help="项目名；省略则自动匹配")
+    p_capture.add_argument("--cwd", default="", help="会话工作目录，用于自动匹配")
+    p_capture.add_argument("--transcript", default="", help="直接指定 transcript 路径")
+    p_capture.add_argument("--event", default="", help="触发事件，例如 turn.complete")
+    p_capture.add_argument("--force", action="store_true", help="transcript 未变也重写")
+    p_capture.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_capture.set_defaults(
+        func=lambda a: capture_session(
+            a.session,
+            a.project,
+            a.cwd,
+            a.transcript,
+            a.event,
+            a.force,
+            a.quiet,
+        )
+    )
+
+    p_move = sub.add_parser("move", help="把会话移到另一个项目，并清理旧项目")
+    p_move.add_argument("--session", required=True, help="会话 id")
+    p_move.add_argument("--project", required=True, help="目标项目名")
+    p_move.add_argument("--cwd", default="", help="会话工作目录，写进关联记录")
+    p_move.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_move.add_argument(
+        "--no-capture",
+        action="store_true",
+        help="只改归属和关联，不立即解析 transcript",
+    )
+    p_move.set_defaults(
+        func=lambda a: move_session(
+            a.session, a.project, a.cwd, a.quiet, a.no_capture
+        )
+    )
+
+    p_remove = sub.add_parser("remove", help="把会话移出所有项目，档案保留在 removed/")
+    p_remove.add_argument("--session", required=True, help="会话 id")
+    p_remove.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_remove.set_defaults(func=lambda a: remove_session(a.session, a.quiet))
+
+    p_restore = sub.add_parser("restore", help="把 removed/ 里的会话放回项目")
+    p_restore.add_argument("--session", required=True, help="会话 id")
+    p_restore.add_argument("--project", default="", help="项目名；省略则自动查找")
+    p_restore.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_restore.set_defaults(
+        func=lambda a: restore_session(a.session, a.project, a.quiet)
+    )
+
+    p_history = sub.add_parser("history", help="查看最近的操作记录")
+    p_history.add_argument("--limit", type=int, default=10, help="显示几条")
+    p_history.set_defaults(func=lambda a: show_history(a.limit))
+
+    p_undo = sub.add_parser("undo", help="撤回最后一次可撤销的操作")
+    p_undo.set_defaults(func=lambda _: undo_last())
+
+    p_list = sub.add_parser("list", help="列出已有项目档案")
+    p_list.set_defaults(func=lambda _: list_projects())
+
+    p_show = sub.add_parser("show", help="打印项目 brief.md")
+    p_show.add_argument("name")
+    p_show.set_defaults(func=lambda a: show_project(a.name))
+
+    p_sessions = sub.add_parser("sessions", help="列出一个项目的会话")
+    p_sessions.add_argument("--project", required=True, help="项目名")
+    p_sessions.add_argument("--current", default="", help="当前会话 id，用于标记")
+    p_sessions.add_argument("--limit", type=int, default=20, help="最多显示几条")
+    p_sessions.set_defaults(
+        func=lambda a: list_sessions(a.project, a.current, a.limit)
+    )
+
+    p_init = sub.add_parser("init", help="新建一个空项目档案")
+    p_init.add_argument("--project", required=True, help="项目名")
+    p_init.add_argument("--cwd", default="", help="当前工作目录，窄目录会写入匹配")
+    p_init.add_argument("--private", action="store_true", help="私密项目：不索引、不注入")
+    p_init.set_defaults(
+        func=lambda a: init_project(a.project, a.cwd, a.private)
+    )
+
+    p_reindex = sub.add_parser("reindex", help="从 projects/*/project.json 重建索引")
+    p_reindex.set_defaults(func=lambda _: reindex_projects())
+
+    p_doctor = sub.add_parser("doctor", help="检查数据目录、档案与锁状态；可清理旧备份")
+    p_doctor.add_argument("--prune", action="store_true", help="预览清理 backups/ 下的旧备份（不删除）")
+    p_doctor.add_argument("--yes", action="store_true", help="配合 --prune 确认执行删除")
+    p_doctor.add_argument(
+        "--keep",
+        type=int,
+        default=DEFAULT_BACKUP_KEEP,
+        help=f"保留最近 N 份备份（默认 {DEFAULT_BACKUP_KEEP}）",
+    )
+    p_doctor.set_defaults(func=lambda a: doctor(a.prune, a.yes, a.keep))
+
+    p_private = sub.add_parser("private", help="设置项目是否私密（不索引、不注入）")
+    p_private.add_argument("--project", required=True, help="项目名")
+    private_group = p_private.add_mutually_exclusive_group()
+    private_group.add_argument("--on", action="store_true", help="设为私密")
+    private_group.add_argument("--off", action="store_true", help="取消私密")
+    p_private.set_defaults(
+        func=lambda a: set_project_private(a.project, not a.off)
+    )
+
+    p_alias = sub.add_parser("alias", help="添加、删除或查看项目别名")
+    p_alias.add_argument("--project", required=True, help="项目名")
+    alias_group = p_alias.add_mutually_exclusive_group()
+    alias_group.add_argument("--add", help="添加别名")
+    alias_group.add_argument("--remove", help="删除别名")
+    alias_group.add_argument("--list", action="store_true", help="查看别名")
+    p_alias.set_defaults(
+        func=lambda a: set_project_alias(
+            a.project,
+            a.add or a.remove or "",
+            "add" if a.add else ("remove" if a.remove else "list"),
+        )
+    )
+
+    p_setdir = sub.add_parser("setdir", help="查看或修改项目的目录匹配")
+    p_setdir.add_argument("--project", required=True, help="项目名")
+    setdir_group = p_setdir.add_mutually_exclusive_group()
+    setdir_group.add_argument("--dir", help="添加一个目录（已有则跳过）")
+    setdir_group.add_argument("--replace", help="替换全部目录匹配")
+    setdir_group.add_argument("--remove", help="移除一个目录，并阻止自动捕获重新学习")
+    setdir_group.add_argument("--clear", action="store_true", help="移除全部目录匹配")
+    setdir_group.add_argument("--list", action="store_true", help="查看目录匹配")
+    p_setdir.set_defaults(
+        func=lambda a: set_project_dir(
+            a.project,
+            a.dir or a.replace or a.remove or "",
+            (
+                "add"
+                if a.dir
+                else "replace"
+                if a.replace
+                else "remove"
+                if a.remove
+                else "clear"
+                if a.clear
+                else "list"
+            ),
+        )
+    )
+
+    p_manual = sub.add_parser("manual", help="查看或修改项目的手写备注（brief.md MANUAL 区）")
+    p_manual.add_argument("--project", required=True, help="项目名")
+    manual_group = p_manual.add_mutually_exclusive_group()
+    manual_group.add_argument("--show", action="store_true", help="查看手写备注（默认）")
+    manual_group.add_argument("--set", help="替换全部手写备注")
+    manual_group.add_argument("--append", help="在现有手写备注后追加")
+    manual_group.add_argument("--clear", action="store_true", help="清空手写备注，恢复默认提示")
+    p_manual.set_defaults(
+        func=lambda a: set_project_manual(
+            a.project,
+            (
+                "set"
+                if a.set is not None
+                else "append"
+                if a.append is not None
+                else "clear"
+                if a.clear
+                else "show"
+            ),
+            a.set or a.append or "",
+        )
+    )
+
+    p_merge = sub.add_parser("merge", help="把一个项目合并到另一个项目")
+    p_merge.add_argument("--source", required=True, help="要并入的项目")
+    p_merge.add_argument("--target", required=True, help="保留的项目")
+    p_merge.add_argument("--yes", action="store_true", help="确认执行；不加只预览")
+    p_merge.add_argument(
+        "--include-archived",
+        action="store_true",
+        help="允许合并已归档的源项目",
+    )
+    p_merge.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="允许把私密项目合并进公开项目",
+    )
+    p_merge.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_merge.set_defaults(
+        func=lambda a: merge_projects(
+            a.source,
+            a.target,
+            a.yes,
+            a.include_archived,
+            a.allow_private,
+            a.quiet,
+        )
+    )
+
+    p_rename = sub.add_parser("rename", help="给项目改名（旧名保留为别名）")
+    p_rename.add_argument("--old", required=True, help="旧项目名或别名")
+    p_rename.add_argument("--new", required=True, help="新项目名")
+    p_rename.set_defaults(func=lambda a: rename_project(a.old, a.new))
+
+    p_archive = sub.add_parser("archive", help="归档项目：不索引、不注入、不自动捕获")
+    p_archive.add_argument("--project", required=True, help="项目名")
+    archive_group = p_archive.add_mutually_exclusive_group()
+    archive_group.add_argument("--on", action="store_true", help="归档")
+    archive_group.add_argument("--off", action="store_true", help="取消归档")
+    p_archive.set_defaults(
+        func=lambda a: set_project_archived(a.project, not a.off)
+    )
+
+    p_unarchive = sub.add_parser("unarchive", help="取消归档（archive --off 的简写）")
+    p_unarchive.add_argument("--project", required=True, help="项目名")
+    p_unarchive.set_defaults(
+        func=lambda a: set_project_archived(a.project, False)
+    )
+
+    p_forget = sub.add_parser("forget", help="删除项目档案（不动原始 transcript）")
+    p_forget.add_argument("--project", required=True, help="项目名")
+    p_forget.add_argument("--yes", action="store_true", help="确认删除；不加只预览")
+    p_forget.set_defaults(func=lambda a: forget_project(a.project, a.yes))
+
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 1
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
