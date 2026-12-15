@@ -21,10 +21,13 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
+import subprocess
 import sys
 import time
 import uuid
@@ -38,6 +41,8 @@ except Exception:
     pass
 
 VERSION = 2
+API_VERSION = 1
+API_SCHEMA_VERSION = 1
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_SKIP = 2
@@ -68,6 +73,72 @@ MAX_HANDOFF_CHARS = 4000
 MAX_UNDO_ITEMS = 50
 MAX_HISTORY_BYTES = 512 * 1024
 MAX_MANUAL_CHARS = 20_000
+MAX_DECISION_CANDIDATES = 8
+MAX_CANDIDATES_PER_SESSION = 3
+MAX_CANDIDATE_CHARS = 240
+SEARCH_DB_NAME = "memory.db"
+SEARCH_SCHEMA_VERSION = 2
+SEARCH_DEFAULT_LIMIT = 60
+SEARCH_MAX_QUERY_CHARS = 128
+VERIFY_SCHEMA = 1
+VERIFY_GIT_TIMEOUT = 2.0
+VERIFY_TOTAL_TIMEOUT = 4.0
+VERIFY_MAX_FILES = 8
+VERIFY_HASH_MAX_BYTES = 2_000_000
+CANDIDATE_DECISION_RE = re.compile(
+    r"(?<![的个这那])决定(?:用|使用|采用|选用|选|做|不|把|以|是|要)?"
+    r"|确定(?:用|使用|采用|选用|选|选择|把|要)"
+    r"|(?<![转变切替更编合兑])改用"
+    r"|(?<![转变切替更编合兑])改成"
+    r"|(?<![转变切替更编合兑])换成"
+    r"|统一(?:用|成)"
+    r"|定为|确定为|采用|选用"
+)
+CANDIDATE_CONSTRAINT_RE = re.compile(
+    r"(?<!要)不要|不得|不许|不准|禁止|必须"
+    r"|别(?:再)?(?:用|动|把|写|改|加|删|碰|发|装|放)"
+    r"|不能|不可以|一律不|以后都|约定|约束条件|约束是|前提是|原则是"
+)
+CANDIDATE_EN_DECISION_RE = re.compile(
+    r"^(?:we|i)\s+(?:finally\s+|already\s+)?"
+    r"(?:decided|will\s+use|will\s+not|won't|must\b|should\s+not\b|don't\b|do\s+not\b)",
+    re.I,
+)
+CANDIDATE_EN_CONSTRAINT_RE = re.compile(
+    r"\b(?:must|never|should\s+not|do\s+not|don't|won't|constraint)\b", re.I
+)
+CANDIDATE_QUESTION_RE = re.compile(
+    r"[？?]\s*[”\"』」]?\s*$|^(?:我想问|想问|请问|问一下)"
+    r"|是什么意思|什么意思|为什么|怎么(?:样|做|办|用|才能|回事|理解)?|如何|什么作用"
+    r"|能不能|可不可以|要不要|会不会|该不该|行不行|好不好|是否"
+    r"|吗\s*[。！!？]?\s*[”\"』」]?\s*$|呢\s*[。！!？]?\s*[”\"』」]?\s*$"
+)
+CANDIDATE_HYPOTHETICAL_RE = re.compile(
+    r"如果|假如|假设|要是|例如|比如|举例|可能|也许|大概|或许|推测"
+)
+CANDIDATE_TASK_INSTRUCTION_RE = re.compile(
+    r"先别动手|把.*方案给我|分哪几个步骤|分几步|下一步(?:做|干)什么|你打算怎么"
+)
+GLOBAL_CONSTRAINT_HEADING_RE = re.compile(
+    r"CLAUDE\.md|global constraints|global CLAUDE|Standing constraints|"
+    r"Security-relevant (?:user )?constraints|Binding global constraints|"
+    r"still in force|must continue to apply|沿用全局规则|安全/操作约束",
+    re.I,
+)
+META_CANDIDATE_PREFIX_RE = re.compile(
+    r"^(?:Security-relevant|Standing constraints|Binding global|Global constraints|"
+    r"All user messages|Primary Request|Summary|User selections|"
+    r"安全/操作约束|操作约束|沿用全局规则|全局规则)\b|"
+    r"^(?:安全/操作约束|操作约束|沿用全局规则)",
+    re.I,
+)
+_HAN_RE = re.compile(r"[㐀-鿿]")
+FILE_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|/)?(?:[\w.\-]+[\\/])*[\w.\-]+\.(?:py|pyw|tsx?|jsx?|mjs|cjs|json|md|markdown|"
+    r"toml|ya?ml|ini|cfg|conf|txt|csv|html?|css|scss|less|sh|bash|ps1|bat|cmd|sql|go|rs|java|kt|"
+    r"c|cc|cpp|hpp?|cs|rb|php|vue|svelte|xml|lock)",
+    re.I,
+)
 
 DEFAULT_MANUAL = (
     "（在这里补充你希望长期保留的说明：项目背景、你的偏好、不能动的东西。\n"
@@ -197,6 +268,139 @@ def normalize_file_path(path: str) -> str:
     return result
 
 
+# ---------------------------------------------------------------- export path sanitization
+
+_EXPORT_WIN_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_EXPORT_PATH_IN_TEXT_RE = re.compile(
+    r"(?P<win>(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|，。；;）)\]]+)"
+    r"|(?P<unc>(?<![A-Za-z0-9_\\])\\\\[^\s\"'<>|，。；;）)\]]+)"
+    r"|(?P<unix>(?<![\w:/])/(?:[^\s/\"'<>|，。；;）)\]]+/)+[^\s/\"'<>|，。；;）)\]]*)"
+)
+
+
+def _export_root_normalize(root: str) -> str:
+    return str(root or "").strip().replace("\\", "/").rstrip("/")
+
+
+def _export_root_key(root_norm: str) -> str:
+    return root_norm.lower() if re.match(r"^[A-Za-z]:/", root_norm) else root_norm
+
+
+def sanitize_export_path(path: str, workspace_roots=None) -> str:
+    """Relativize an absolute path for external output; keep relative paths as-is.
+
+    Absolute paths inside a known workspace root become a relative path with
+    forward slashes; paths outside every root become ``<外部>/<basename>`` so no
+    absolute prefix, user name or drive leaks. Relative paths are untouched.
+    """
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    win_abs = bool(_EXPORT_WIN_ABS_RE.match(raw))
+    drive_relative = bool(re.match(r"^[A-Za-z]:", raw)) and not win_abs
+    unc = raw.startswith("\\\\") or raw.startswith("//")
+    unix_abs = raw.startswith("/") and not unc
+    if not (win_abs or drive_relative or unc or unix_abs):
+        return raw
+    norm_raw = raw.replace("\\", "/")
+    cleaned = norm_raw.rstrip("/")
+    basename = cleaned.rsplit("/", 1)[-1] if "/" in cleaned else cleaned
+    if re.fullmatch(r"[A-Za-z]:", basename or ""):
+        basename = ""
+    if win_abs:
+        raw_key = norm_raw.lower()
+        for root in workspace_roots or []:
+            root_norm = _export_root_normalize(root)
+            if not root_norm or not re.match(r"^[A-Za-z]:/", root_norm):
+                continue
+            root_key = root_norm.lower()
+            if raw_key == root_key:
+                return basename or "."
+            if raw_key.startswith(root_key + "/"):
+                relative = norm_raw[len(root_norm) + 1 :]
+                return relative or basename
+        return f"<外部>/{basename}" if basename else "<外部>"
+    if unix_abs:
+        raw_key = norm_raw
+        for root in workspace_roots or []:
+            root_norm = _export_root_normalize(root)
+            if not root_norm.startswith("/"):
+                continue
+            if raw_key == root_norm:
+                return basename or "."
+            if raw_key.startswith(root_norm + "/"):
+                relative = norm_raw[len(root_norm) + 1 :]
+                return relative or basename
+        return f"<外部>/{basename}" if basename else "<外部>"
+    return f"<外部>/{basename}" if basename else "<外部>"
+
+
+def sanitize_export_text(text: str, workspace_roots=None) -> str:
+    """Replace absolute path substrings in free text for external output."""
+    if not isinstance(text, str) or not text:
+        return text
+
+    def replace(match) -> str:
+        return sanitize_export_path(match.group(0), workspace_roots)
+
+    return _EXPORT_PATH_IN_TEXT_RE.sub(replace, text)
+
+
+def _sanitize_export_value(value, workspace_roots):
+    if isinstance(value, str):
+        return sanitize_export_text(value, workspace_roots)
+    if isinstance(value, list):
+        return [_sanitize_export_value(item, workspace_roots) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_export_value(item, workspace_roots)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _project_workspace_roots(doc, state=None) -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+
+    def add(value) -> None:
+        norm = _export_root_normalize(value)
+        if not norm:
+            return
+        if not (re.match(r"^[A-Za-z]:/", norm) or norm.startswith("/")):
+            return
+        key = _export_root_key(norm)
+        if key in seen:
+            return
+        seen.add(key)
+        roots.append(norm)
+
+    if isinstance(doc, dict):
+        for group in doc.get("groups") or []:
+            if isinstance(group, dict):
+                add(group.get("workspace"))
+    if isinstance(state, dict):
+        for session in state.get("sessions") or []:
+            if isinstance(session, dict):
+                add(session.get("workspace"))
+                add(session.get("cwd"))
+    return sorted(roots, key=len, reverse=True)
+
+
+def _all_project_workspace_roots() -> list[str]:
+    roots: list[str] = []
+    seen: set[str] = set()
+    for project_dir, doc in iter_project_docs():
+        state = load_json(project_dir / "state.json", {})
+        for root in _project_workspace_roots(doc, state if isinstance(state, dict) else None):
+            key = _export_root_key(root)
+            if key in seen:
+                continue
+            seen.add(key)
+            roots.append(root)
+    return sorted(roots, key=len, reverse=True)
+
+
 def ensure_group_ids(groups: list[dict], project_name: str) -> list[dict]:
     """Repair old groups with no id/name so matching and state stay stable."""
     cleaned: list[dict] = []
@@ -280,6 +484,51 @@ def human_count(session: dict) -> int:
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- Core JSON API
+
+def emit_core(payload: dict) -> None:
+    """Write exactly one JSON object to stdout (the Core API contract)."""
+    print(json.dumps(payload, ensure_ascii=False, default=str))
+
+
+def core_ok(command: str, **fields) -> dict:
+    payload = {
+        "ok": True,
+        "api_version": API_VERSION,
+        "schema_version": API_SCHEMA_VERSION,
+        "command": command,
+    }
+    payload.update(fields)
+    return payload
+
+
+def core_error(
+    command: str,
+    error_code: str,
+    message: str,
+    *,
+    skipped: bool = False,
+    reason: str = "",
+    warnings: list[str] | None = None,
+    **extra,
+) -> dict:
+    payload = {
+        "ok": False,
+        "api_version": API_VERSION,
+        "schema_version": API_SCHEMA_VERSION,
+        "command": command,
+        "error": message,
+        "error_code": error_code,
+        "skipped": bool(skipped),
+    }
+    if reason:
+        payload["reason"] = reason
+    if warnings is not None:
+        payload["warnings"] = list(warnings)
+    payload.update(extra)
+    return payload
 
 
 def load_json(path: Path, default=None):
@@ -521,7 +770,9 @@ def parse_transcript(path: Path) -> dict:
             if isinstance(cwd, str) and cwd:
                 result["cwd"] = cwd
             branch = entry.get("gitBranch")
-            if isinstance(branch, str) and branch:
+            if isinstance(branch, str) and branch and branch.upper() != "HEAD":
+                # Claude Code writes a literal "HEAD" on many entries; keep the
+                # last real branch name instead of letting HEAD overwrite it.
                 result["git_branch"] = branch
 
             if kind == "custom-title":
@@ -853,10 +1104,222 @@ def build_decisions(sessions: list[dict]) -> list[dict]:
                     "session": session.get("session_id", ""),
                     "question": redact(questions),
                     "answer": answer,
+                    "source": "ask",
+                    "status": "confirmed",
                 }
             )
     decisions.sort(key=lambda d: d.get("at", ""), reverse=True)
     return decisions[:MAX_DECISIONS]
+
+
+def split_candidate_sentences(text: str) -> list[str]:
+    parts = re.split(r"(?<=[。！？!?；;])|\n+", text or "")
+    return [part.strip() for part in parts if part and part.strip()]
+
+
+def _clean_candidate(text: str) -> str:
+    line = text.strip()
+    line = re.sub(r"^(?:[-*+]|\d+[.)、])\s*", "", line)
+    line = re.sub(r"^\[[ xX]\]\s*", "", line)
+    line = re.sub(r"\s+", " ", line)
+    return line.strip()
+
+
+def _candidate_bigrams(text: str) -> set[str]:
+    flat = re.sub(r"[\s\W_]+", "", text or "").lower()
+    return {flat[i : i + 2] for i in range(max(0, len(flat) - 1))}
+
+
+def _candidate_similar(left: str, right: str) -> bool:
+    a = _candidate_bigrams(left)
+    b = _candidate_bigrams(right)
+    if not a or not b:
+        return False
+    return len(a & b) / min(len(a), len(b)) >= 0.9
+
+
+def _looks_like_pasted_block(text: str) -> bool:
+    """A long, structured message is usually pasted analysis, not a decision."""
+    raw = str(text or "")
+    lines = [line for line in raw.splitlines() if line.strip()]
+    if len(raw) >= 320 and (len(lines) >= 6 or raw.count("\n") >= 8):
+        return True
+    if "```" in raw and len(lines) >= 4:
+        return True
+    return False
+
+
+def _strip_global_constraint_blocks(text: str) -> str:
+    """Drop verbatim CLAUDE.md constraint blocks copied into compact section 6."""
+    lines = str(text or "").splitlines()
+    kept: list[str] = []
+    skipping = False
+
+    def probe(line: str) -> str:
+        return re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line).strip()
+
+    for line in lines:
+        stripped = probe(line)
+        if not stripped:
+            skipping = False
+            kept.append(line)
+            continue
+        heading = stripped.lstrip("*").strip()
+        if GLOBAL_CONSTRAINT_HEADING_RE.search(heading) and (
+            heading.endswith((":", "：", ":**"))
+            or heading.startswith(
+                (
+                    "**",
+                    "Security-relevant",
+                    "Standing",
+                    "Binding",
+                    "Global",
+                    "CLAUDE.md",
+                    "安全/操作约束",
+                    "操作约束",
+                    "沿用全局规则",
+                    "全局规则",
+                )
+            )
+        ):
+            skipping = True
+            continue
+        if skipping:
+            if (
+                re.match(r"^\s*(?:[-*+]|\d+[.)])\s+", line)
+                or stripped.startswith(("「", "“", '"', "'"))
+            ):
+                continue
+            skipping = False
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def build_decision_candidates(sessions: list[dict]) -> list[dict]:
+    """Rule-based candidates from user messages and compact section 6.
+
+    Every entry is marked ``candidate`` and rendered apart from the confirmed
+    AskUserQuestion decisions; nothing here is treated as confirmed.
+    Questions, hypotheticals, pasted analysis, markdown/meta lines and
+    English system constraints are skipped; near-duplicates are merged.
+    """
+    candidates: list[dict] = []
+    seen_keys: set[str] = set()
+    for session in sessions:
+        sid = str(session.get("session_id") or "")
+        sources: list[tuple[str, str, str]] = []
+        for turn in session.get("human_turns") or []:
+            if not isinstance(turn, dict):
+                continue
+            text = str(turn.get("text") or "")
+            if text:
+                sources.append(
+                    ("human", text, str(turn.get("at") or session.get("last_at") or ""))
+                )
+        compact = session.get("compact")
+        all_messages = section_text(compact, "6")
+        if all_messages:
+            sources.append(
+                ("compact", all_messages, str(session.get("last_at") or ""))
+            )
+        per_session = 0
+        for origin, raw, at in sources:
+            if origin == "human" and _looks_like_pasted_block(raw):
+                continue
+            raw = _strip_global_constraint_blocks(raw)
+            for sentence in split_candidate_sentences(raw):
+                raw_line = sentence.strip()
+                if (
+                    raw_line.startswith(("#", ">", "|", "**"))
+                    or (raw_line.startswith("*") and not raw_line.startswith("* "))
+                ):
+                    continue
+                line_body = re.sub(r"^(?:[-*+]|\d+[.)、])\s+", "", raw_line).strip()
+                if META_CANDIDATE_PREFIX_RE.search(line_body):
+                    continue
+                clean = _clean_candidate(raw_line)
+                if not clean or clean.startswith(("`", "|")):
+                    continue
+                # Very long sentences are usually pasted prose, not a single
+                # decision; skip them instead of truncating mid-thought.
+                if len(clean) < 6 or len(clean) > MAX_CANDIDATE_CHARS * 2:
+                    continue
+                probe = clean.strip("“”\"'「」『』 ")
+                if CANDIDATE_QUESTION_RE.search(probe):
+                    continue
+                if CANDIDATE_HYPOTHETICAL_RE.search(probe):
+                    continue
+                if CANDIDATE_TASK_INSTRUCTION_RE.search(probe):
+                    continue
+                if _HAN_RE.search(probe):
+                    decision = CANDIDATE_DECISION_RE.search(probe)
+                    constraint = CANDIDATE_CONSTRAINT_RE.search(probe)
+                    if not decision and not constraint:
+                        continue
+                    kind = "constraint" if constraint else "decision"
+                else:
+                    if not CANDIDATE_EN_DECISION_RE.search(probe):
+                        continue
+                    kind = (
+                        "constraint"
+                        if CANDIDATE_EN_CONSTRAINT_RE.search(probe)
+                        else "decision"
+                    )
+                text = redact(short(clean, MAX_CANDIDATE_CHARS))
+                key = re.sub(r"[\s\W_]+", "", text).lower()
+                if not key or key in seen_keys:
+                    continue
+                if any(_candidate_similar(text, item["text"]) for item in candidates):
+                    continue
+                seen_keys.add(key)
+                candidates.append(
+                    {
+                        "text": text,
+                        "kind": kind,
+                        "at": at,
+                        "session": sid,
+                        "source": "user_message",
+                        "status": "candidate",
+                    }
+                )
+                per_session += 1
+                if per_session >= MAX_CANDIDATES_PER_SESSION:
+                    break
+                if len(candidates) >= MAX_DECISION_CANDIDATES:
+                    candidates.sort(key=lambda c: c.get("at", ""), reverse=True)
+                    return candidates
+            if per_session >= MAX_CANDIDATES_PER_SESSION:
+                break
+        if len(candidates) >= MAX_DECISION_CANDIDATES:
+            break
+    candidates.sort(key=lambda c: c.get("at", ""), reverse=True)
+    return candidates
+
+
+def extract_compact_files(compact: dict | None, limit: int = 10) -> list[str]:
+    """File paths mentioned in compact section 3 (Files and Code Sections)."""
+    text = section_text(compact, "3")
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in FILE_PATH_RE.finditer(text):
+        # Skip URLs such as https://example.com/a.py: the match starts after
+        # a "/" and would otherwise look like a relative file path.
+        if match.start() > 0 and text[match.start() - 1] == "/":
+            continue
+        raw = match.group(0).strip("`'\"*_ ")
+        if not raw or "://" in raw or raw.lower().startswith("http"):
+            continue
+        path = normalize_file_path(raw)
+        key = path.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append(path)
+        if len(found) >= limit:
+            break
+    return found
 
 
 def build_file_stats(sessions: list[dict]) -> list[dict]:
@@ -948,15 +1411,30 @@ def build_state(project_name: str, groups: list[dict], sessions: list[dict]) -> 
 
     pending = section_text(latest_compact, "7")
     pending_stale = False
+    pending_source = ""
+    pending_session = ""
+    pending_at = ""
+    if pending:
+        pending_source = "compact"
+        pending_session = str((latest or {}).get("session_id") or "")
+        pending_at = str((latest or {}).get("last_at") or "")
     if not pending and latest:
         pending = "\n".join(
             f"- {todo['content']}"
             for todo in latest.get("todos") or []
             if todo.get("status") != "completed" and todo.get("content")
         )
+        if pending:
+            pending_source = "todo"
+            pending_session = str(latest.get("session_id") or "")
+            pending_at = str(latest.get("last_at") or "")
     if not pending:
         pending = section_text(any_compact, "7")
         pending_stale = bool(pending)
+        if pending:
+            pending_source = "compact"
+            pending_session = str((any_compact or {}).get("session_id") or "")
+            pending_at = str((any_compact or {}).get("last_at") or "")
 
     # An older compact's "next step" is stale once a never-compacted session
     # has moved on. Only the newest compact may speak for the next step.
@@ -966,16 +1444,46 @@ def build_state(project_name: str, groups: list[dict], sessions: list[dict]) -> 
 
     concepts = section_text(latest_compact or any_compact, "2")
     errors = section_text(latest_compact or any_compact, "4")
+    problems = section_text(latest_compact or any_compact, "5")
+
+    todo_status: dict[str, str] = {}
+    for session in sessions:
+        for todo in session.get("todos") or []:
+            content = str(todo.get("content") or "")
+            if content and content not in todo_status:
+                todo_status[content] = str(todo.get("status") or "pending")
 
     todos = dedupe_items(parse_bullets(pending, MAX_BULLETS))
     if not todos:
         for session in sessions:
             for todo in session.get("todos") or []:
-                if todo.get("status") != "completed":
+                if todo.get("status") != "completed" and todo.get("content"):
                     todos.append(todo["content"])
             if todos:
+                pending_source = pending_source or "todo"
+                pending_session = pending_session or str(session.get("session_id") or "")
+                pending_at = pending_at or str(session.get("last_at") or "")
                 break
         todos = dedupe_items(todos)
+
+    todo_items = [
+        {
+            "content": item,
+            "status": todo_status.get(item, "pending"),
+            "source": pending_source or "todo",
+            "session": pending_session,
+            "at": pending_at,
+        }
+        for item in todos
+    ]
+
+    files = build_file_stats(sessions)
+    if not files:
+        compact_files = extract_compact_files(latest_compact or any_compact)
+        files = [
+            {"path": path, "edits": 0, "sessions": 0, "source": "compact"}
+            for path in compact_files
+        ]
 
     return {
         "version": VERSION,
@@ -990,9 +1498,12 @@ def build_state(project_name: str, groups: list[dict], sessions: list[dict]) -> 
         "next_step": tidy_block(next_step, 1400),
         "concepts": tidy_block(concepts, 1400),
         "errors": tidy_block(errors, 1200),
+        "problems": tidy_block(problems, 1600),
         "todos": todos,
+        "todo_items": todo_items,
         "decisions": build_decisions(sessions),
-        "files": build_file_stats(sessions),
+        "decision_candidates": build_decision_candidates(sessions),
+        "files": files,
         "sessions": [
             {
                 "session_id": s.get("session_id", ""),
@@ -1027,6 +1538,9 @@ def render_brief(project_name: str, groups: list[dict], sessions: list[dict], st
         f"> 最后更新：{updated} ｜ 目录匹配：{group_desc} ｜ 会话：{len(sessions)} 个"
         f" ｜ 最近活动：{fmt_time(last_active)}"
     )
+    verification = state.get("verification")
+    if isinstance(verification, dict) and verification.get("label"):
+        lines.append(f"> 现场核对：{verification_display(verification)}")
     lines.append("")
     lines.append("<!-- MANUAL:BEGIN -->")
     lines.append(manual.strip() or DEFAULT_MANUAL)
@@ -1057,16 +1571,29 @@ def render_brief(project_name: str, groups: list[dict], sessions: list[dict], st
     decisions = state.get("decisions") or []
     if decisions:
         body = "\n".join(
-            f"- **{fmt_date(d.get('at',''))}** 问：{d.get('question','')} → 答：{d.get('answer','')}"
+            f"- **{fmt_date(d.get('at',''))}**（已确认）问：{d.get('question','')} → 答：{d.get('answer','')}"
             for d in decisions
         )
     else:
         body = ""
     add_heading("关键决策", body)
 
+    candidates = state.get("decision_candidates") or []
+    if candidates:
+        body = "\n".join(
+            f"- **{fmt_date(c.get('at',''))}**（待确认 · "
+            f"{'约束' if c.get('kind') == 'constraint' else '决定'}）{c.get('text','')}"
+            for c in candidates
+        )
+        add_heading("待确认的决定与约束", body)
+
     files = state.get("files") or []
     body = "\n".join(
-        f"- `{f['path']}` · 修改 {f['edits']} 次 · {f['sessions']} 个会话"
+        (
+            f"- `{f['path']}` · 修改 {f['edits']} 次 · {f['sessions']} 个会话"
+            if f.get("edits")
+            else f"- `{f['path']}` · 摘要提及"
+        )
         for f in files
     )
     add_heading("涉及文件", body)
@@ -1084,6 +1611,7 @@ def render_brief(project_name: str, groups: list[dict], sessions: list[dict], st
         body = ""
     add_heading("关联会话", body)
 
+    add_heading("问题与解决", state.get("problems", ""))
     add_heading("经验与坑", state.get("errors", ""))
     add_heading("关键概念", state.get("concepts", ""))
 
@@ -1100,6 +1628,7 @@ def render_handoff(
     sessions: list[dict],
     state: dict,
     limit: int = MAX_HANDOFF_CHARS,
+    manual: str = "",
 ) -> str:
     """A compact, injection-ready card: what to know before continuing.
 
@@ -1118,11 +1647,18 @@ def render_handoff(
         f"- 记忆更新：{updated}",
         f"- 目录匹配：{group_desc} ｜ 会话：{len(sessions)} 个"
         f" ｜ 最近活动：{fmt_time(last_active)}",
-        "",
-        "> 这是本机记忆管家生成的项目档案。请直接在此基础上继续，"
-        "不要从头重新分析整个项目；不确定的细节再查文件。",
-        "",
     ]
+    verification = state.get("verification")
+    if isinstance(verification, dict) and verification.get("label"):
+        lines.append(f"- 现场核对：{verification_display(verification)}")
+    lines.extend(
+        [
+            "",
+            "> 这是本机记忆管家生成的项目档案。请直接在此基础上继续，"
+            "不要从头重新分析整个项目；不确定的细节再查文件。",
+            "",
+        ]
+    )
 
     def add(title: str, body: str, budget: int) -> None:
         clean = tidy_block(body, budget)
@@ -1130,6 +1666,9 @@ def render_handoff(
             lines.extend([f"## {title}", "", clean, ""])
 
     add("项目目标", state.get("goal", ""), 600)
+    manual_text = manual.strip()
+    if manual_text and manual_text != DEFAULT_MANUAL.strip():
+        add("人工备注（用户手写）", manual_text, 560)
     add("当前进展", state.get("current_work", ""), 900)
     add("下一步", state.get("next_step", ""), 450)
 
@@ -1138,27 +1677,41 @@ def render_handoff(
         body = "\n".join(f"- [ ] {item}" for item in todos[:MAX_BULLETS])
         if state.get("pending_stale"):
             body = "> 来自较早会话，可能已过期，先核对。\n\n" + body
-        add("未完成待办", body, 750)
+        add("未完成待办", body, 690)
 
     decisions = state.get("decisions") or []
     if decisions:
         body = "\n".join(
-            f"- **{fmt_date(item.get('at',''))}** 问：{item.get('question','')}"
+            f"- **{fmt_date(item.get('at',''))}**（已确认）问：{item.get('question','')}"
             f" → 答：{item.get('answer','')}"
             for item in decisions[:6]
         )
-        add("关键决策", body, 650)
+        add("关键决策", body, 560)
+
+    candidates = state.get("decision_candidates") or []
+    if candidates:
+        body = "\n".join(
+            f"- **{fmt_date(item.get('at',''))}**（待确认 · "
+            f"{'约束' if item.get('kind') == 'constraint' else '决定'}）{item.get('text','')}"
+            for item in candidates[:6]
+        )
+        add("待确认的决定与约束", body, 380)
 
     files = state.get("files") or []
     if files:
         body = "\n".join(
-            f"- `{item['path']}` · 修改 {item['edits']} 次"
+            (
+                f"- `{item['path']}` · 修改 {item['edits']} 次"
+                if item.get("edits")
+                else f"- `{item['path']}` · 摘要提及"
+            )
             for item in files[:8]
         )
-        add("关键文件", body, 500)
+        add("关键文件", body, 380)
 
-    add("坑与经验", state.get("errors", ""), 450)
-    add("关键概念", state.get("concepts", ""), 350)
+    add("问题与解决", state.get("problems", ""), 360)
+    add("坑与经验", state.get("errors", ""), 300)
+    add("关键概念", state.get("concepts", ""), 220)
 
     if sessions:
         body = "\n".join(
@@ -1167,7 +1720,7 @@ def render_handoff(
             f"（`{session.get('session_id','')[:8]}`）"
             for session in sessions[:6]
         )
-        add("最近的会话", body, 400)
+        add("最近的会话", body, 220)
 
     text = "\n".join(lines).rstrip() + "\n"
     if len(text) > limit:
@@ -1209,11 +1762,34 @@ def render_changelog(project_name: str, sessions: list[dict]) -> str:
 
 def read_manual(brief_path: Path) -> str:
     try:
-        text = brief_path.read_text(encoding="utf-8")
+        text = brief_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
     match = MANUAL_RE.search(text)
     return match.group(1).strip() if match else ""
+
+
+def read_manual_for_rebuild(brief_path: Path) -> tuple[str, str]:
+    """Read the MANUAL block before a brief rewrite.
+
+    Returns ``(manual, problem)``. An empty problem means the brief may be
+    rewritten: it does not exist yet (a new project), is empty, or its MANUAL
+    block was read cleanly. A non-empty problem means the existing brief.md must
+    be kept untouched, so a transient read error or damaged marker never
+    erases hand-written notes.
+    """
+    try:
+        text = brief_path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return "", ""
+    except OSError as exc:
+        return "", f"读取 {brief_path.name} 失败（{exc}），保留原文件不重写"
+    match = MANUAL_RE.search(text)
+    if match:
+        return match.group(1).strip(), ""
+    if text.strip():
+        return "", f"{brief_path.name} 缺少 MANUAL 标记，保留原文件不重写"
+    return "", ""
 
 
 def write_manual(brief_path: Path, manual: str) -> None:
@@ -1340,6 +1916,1271 @@ def load_project_sessions(project_dir: Path) -> list[dict]:
         if isinstance(record, dict) and record.get("session_id"):
             sessions.append(record)
     return sessions
+
+
+# ---------------------------------------------------------------- search index
+
+SEARCH_SOURCE_KIND = {
+    "project": "project",
+    "session": "session",
+    "human": "session",
+    "assistant": "session",
+    "compact": "session",
+    "goal": "archive",
+    "current": "archive",
+    "next": "archive",
+    "problem": "archive",
+    "concept": "archive",
+    "error": "archive",
+    "todo": "archive",
+    "todo-stale": "archive",
+    "decision": "archive",
+    "candidate": "archive",
+    "file": "archive",
+    "verification": "archive",
+    "brief": "archive",
+    "changelog": "archive",
+}
+
+SEARCH_LABELS = {
+    "goal": "目标",
+    "current": "当前进展",
+    "next": "下一步",
+    "problem": "问题与解决",
+    "concept": "关键概念",
+    "error": "经验与坑",
+    "todo": "待办",
+    "todo-stale": "待办（可能过期）",
+    "decision": "决策",
+    "candidate": "待确认",
+    "file": "文件",
+    "verification": "现场核对",
+    "changelog": "变更日志",
+}
+
+
+def search_db_path() -> Path:
+    return DATA_DIR / SEARCH_DB_NAME
+
+
+def _remove_search_db_files(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            Path(str(path) + suffix).unlink()
+        except OSError:
+            pass
+
+
+def _connect_search_db() -> sqlite3.Connection:
+    search_db_path().parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(search_db_path()), timeout=5.0)
+    conn.execute("PRAGMA busy_timeout=5000")
+    return conn
+
+
+def _init_search_db(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS documents USING fts5("
+        "project UNINDEXED, kind UNINDEXED, source UNINDEXED, session_id UNINDEXED, "
+        "title UNINDEXED, at UNINDEXED, text, tokenize='trigram')"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    )
+    conn.execute(f"PRAGMA user_version = {SEARCH_SCHEMA_VERSION}")
+
+
+def _open_search_db(force_rebuild: bool = False) -> sqlite3.Connection:
+    path = search_db_path()
+    if force_rebuild:
+        _remove_search_db_files(path)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect_search_db()
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != SEARCH_SCHEMA_VERSION:
+            conn.close()
+            conn = None
+            _remove_search_db_files(path)
+            conn = _connect_search_db()
+        _init_search_db(conn)
+        conn.execute("SELECT count(*) FROM documents").fetchone()
+        return conn
+    except sqlite3.Error:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _remove_search_db_files(path)
+        conn = _connect_search_db()
+        _init_search_db(conn)
+        conn.execute("SELECT count(*) FROM documents").fetchone()
+        return conn
+
+
+def _open_readonly_search_db() -> sqlite3.Connection:
+    """Open an existing search index without creating, migrating or deleting it."""
+    path = search_db_path()
+    if not path.is_file():
+        raise sqlite3.OperationalError("no search index")
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+    conn.execute("PRAGMA busy_timeout=1000")
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error:
+        conn.close()
+        raise
+    if version != SEARCH_SCHEMA_VERSION:
+        conn.close()
+        raise sqlite3.DatabaseError("search index version mismatch")
+    return conn
+
+
+def _search_fingerprint(project_dir: Path) -> str:
+    """Changes whenever any archive file of one project changes."""
+    parts: list[str] = []
+    for name in ("project.json", "state.json", "brief.md", "changelog.md"):
+        path = project_dir / name
+        try:
+            st = path.stat()
+            parts.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            parts.append(f"{name}:-")
+    sessions_dir = project_dir / "sessions"
+    if sessions_dir.is_dir():
+        for path in sorted(sessions_dir.glob("*.json")):
+            try:
+                st = path.stat()
+                parts.append(f"s:{path.name}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                continue
+    return hashlib.sha1("|".join(parts).encode("utf-8")).hexdigest()
+
+
+def _scan_session_docs(project: str, session: dict) -> list[tuple]:
+    sid = str(session.get("session_id") or "")
+    title = short(str(session.get("title") or sid[:8]), 120)
+    last_at = str(session.get("last_at") or session.get("group_updated_at") or "")
+    rows: list[tuple] = []
+
+    def add(source: str, at: str, text: str, title_text: str = title) -> None:
+        clean = redact(str(text or "")).strip()
+        if clean:
+            rows.append((project, source, sid, title_text, at, clean))
+
+    add("session", last_at, title)
+    for turn in session.get("human_turns") or []:
+        if isinstance(turn, dict) and turn.get("text"):
+            add("human", str(turn.get("at") or last_at), str(turn["text"]))
+    if session.get("last_assistant"):
+        add("assistant", last_at, session["last_assistant"])
+    compact = session.get("compact")
+    if isinstance(compact, dict):
+        sections = compact.get("sections") or {}
+        if isinstance(sections, dict):
+            for num in sorted(sections.keys(), key=lambda value: str(value)):
+                section = sections.get(num)
+                if isinstance(section, dict) and section.get("text"):
+                    add(
+                        "compact",
+                        last_at,
+                        str(section["text"]),
+                        f"{short(title, 80)} §{num}",
+                    )
+    return rows
+
+
+def _project_search_docs(project_dir: Path, doc: dict, state: dict) -> list[tuple]:
+    name = str(doc.get("name") or project_dir.name)
+    aliases: list[str] = []
+    for alias in [
+        *(doc.get("aliases") or []),
+        *project_group_names(doc),
+        project_dir.name,
+    ]:
+        text = str(alias or "").strip()
+        if text and text != name and text not in aliases:
+            aliases.append(text)
+    rows: list[tuple] = []
+
+    def add(source: str, at: str, text: str, title_text: str = name) -> None:
+        clean = redact(str(text or "")).strip()
+        if clean:
+            rows.append((name, source, "", title_text, at, clean))
+
+    updated = str(state.get("updated_at") or "")
+    sessions = load_project_sessions(project_dir)
+    project_text = (
+        f"{name}{' · ' + '、'.join(aliases) if aliases else ''}"
+        f" · {len(sessions)} 个会话"
+    )
+    add("project", updated, project_text)
+    for source, key in (
+        ("goal", "goal"),
+        ("current", "current_work"),
+        ("next", "next_step"),
+        ("problem", "problems"),
+        ("concept", "concepts"),
+        ("error", "errors"),
+    ):
+        value = state.get(key)
+        if isinstance(value, str) and value.strip():
+            add(source, updated, value)
+    pending_stale = bool(state.get("pending_stale"))
+    todo_source = "todo-stale" if pending_stale else "todo"
+    if state.get("pending_text") and not state.get("todos"):
+        add(todo_source, updated, state.get("pending_text"))
+    for item in state.get("todos") or []:
+        if isinstance(item, str) and item.strip():
+            add(todo_source, updated, item)
+    for item in state.get("decisions") or []:
+        if isinstance(item, dict):
+            text = f"{item.get('question', '')} → {item.get('answer', '')}".strip()
+            add("decision", str(item.get("at") or updated), text)
+    for item in state.get("decision_candidates") or []:
+        if isinstance(item, dict) and item.get("text"):
+            add("candidate", str(item.get("at") or updated), str(item["text"]))
+    for item in state.get("files") or []:
+        if isinstance(item, dict) and item.get("path"):
+            add("file", updated, str(item["path"]))
+    verification = state.get("verification")
+    if isinstance(verification, dict) and (
+        verification.get("label") or verification.get("summary")
+    ):
+        add(
+            "verification",
+            str(verification.get("checked_at") or updated),
+            f"{verification.get('label', '')} {verification.get('summary', '')}".strip(),
+        )
+
+    brief_path = project_dir / "brief.md"
+    try:
+        brief_text = brief_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        brief_text = ""
+    if brief_text:
+        # The MANUAL block keeps user text raw in brief.md; redact before
+        # indexing and skip the default placeholder wording.
+        clean_brief = redact(brief_text.replace(DEFAULT_MANUAL, "").strip())
+        if clean_brief:
+            rows.append((name, "brief", "", name, updated, clean_brief))
+    changelog_path = project_dir / "changelog.md"
+    try:
+        changelog_text = changelog_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        changelog_text = ""
+    if changelog_text.strip():
+        rows.append((name, "changelog", "", name, updated, redact(changelog_text).strip()))
+    for session in sessions:
+        if isinstance(session, dict):
+            rows.extend(_scan_session_docs(name, session))
+    return rows
+
+
+def _set_search_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO meta(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def sync_search_index(
+    conn: sqlite3.Connection | None = None, force_rebuild: bool = False
+) -> int:
+    """Bring memory.db up to date with the visible project JSON/Markdown files."""
+    own = conn is None
+    if own:
+        conn = _open_search_db(force_rebuild)
+    assert conn is not None
+    try:
+        visible: dict[str, tuple[Path, dict]] = {}
+        for project_dir, doc in iter_project_docs():
+            if project_is_hidden(doc):
+                continue
+            name = str(doc.get("name") or project_dir.name)
+            visible[name] = (project_dir, doc)
+        indexed = {
+            row[0] for row in conn.execute("SELECT DISTINCT project FROM documents")
+        }
+        for old in indexed - set(visible):
+            with conn:
+                conn.execute("DELETE FROM documents WHERE project = ?", (old,))
+                conn.execute("DELETE FROM meta WHERE key = ?", (f"proj:{old}",))
+        for name, (project_dir, doc) in visible.items():
+            fingerprint = _search_fingerprint(project_dir)
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (f"proj:{name}",)
+            ).fetchone()
+            if row and row[0] == fingerprint:
+                continue
+            state = load_json(project_dir / "state.json")
+            if not isinstance(state, dict):
+                state = {}
+            docs = _project_search_docs(project_dir, doc, state)
+            rows_to_insert = [
+                (
+                    project,
+                    SEARCH_SOURCE_KIND.get(source, "archive"),
+                    source,
+                    session_id,
+                    title,
+                    at,
+                    text,
+                )
+                for (project, source, session_id, title, at, text) in docs
+            ]
+            with conn:
+                conn.execute("DELETE FROM documents WHERE project = ?", (name,))
+                conn.executemany(
+                    "INSERT INTO documents(project, kind, source, session_id, title, at, text) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows_to_insert,
+                )
+                _set_search_meta(conn, f"proj:{name}", fingerprint)
+        conn.commit()
+        return len(visible)
+    finally:
+        if own:
+            conn.close()
+
+
+def _like_escape(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _fts_phrase(term: str) -> str:
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _search_snippet(text: str, terms: list[str], width: int = 160) -> str:
+    flat = re.sub(r"\s+", " ", text or "").strip()
+    lowered = flat.lower()
+    best = -1
+    length = 0
+    for term in terms:
+        at = lowered.find(term.lower())
+        if at >= 0 and (best < 0 or at < best):
+            best = at
+            length = len(term)
+    if best < 0:
+        return short(flat, 120)
+    start = max(0, best - 40)
+    end = min(len(flat), best + length + 40)
+    piece = flat[start:end]
+    if len(piece) > width:
+        piece = piece[:width]
+    return ("…" if start > 0 else "") + piece + ("…" if end < len(flat) else "")
+
+
+def _fmt_short_time(value: str) -> str:
+    if not value:
+        return "未知"
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone()
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:
+        head = str(value)[:16].replace("T", " ")
+        return head or "未知"
+
+
+def _format_search_hit(row: tuple, terms: list[str]) -> dict:
+    project, source, session_id, title, at, text = row
+    kind = SEARCH_SOURCE_KIND.get(source, "archive")
+    snippet = _search_snippet(text, terms)
+    if source == "project":
+        display = text
+    elif source == "session":
+        display = f"{snippet} · {_fmt_short_time(at)}"
+    elif source == "human":
+        display = f"用户发言：{snippet} · {title} · {_fmt_short_time(at)}"
+    elif source == "assistant":
+        display = f"助手回复：{snippet} · {title} · {_fmt_short_time(at)}"
+    elif source == "compact":
+        display = f"会话摘要：{snippet} · {title} · {_fmt_short_time(at)}"
+    elif source == "brief":
+        display = f"档案：{snippet}"
+    elif source == "verification":
+        display = f"现场核对：{text}"
+    else:
+        label = SEARCH_LABELS.get(source, source)
+        display = f"{label}：{snippet}"
+    return {
+        "kind": kind,
+        "project": project,
+        "text": display,
+        "source": source,
+        "session_id": session_id,
+        "at": at,
+    }
+
+
+def search_memory(
+    query: str,
+    project: str = "",
+    limit: int = SEARCH_DEFAULT_LIMIT,
+    rebuild: bool = False,
+    sync: bool = True,
+    readonly: bool = False,
+) -> dict:
+    query = re.sub(r"[\x00-\x1f]+", " ", str(query or "")).strip()
+    query = query[:SEARCH_MAX_QUERY_CHARS]
+    terms = [term for term in re.split(r"\s+", query) if term]
+    if not terms:
+        return {"ok": True, "query": query, "hits": [], "total": 0}
+    if readonly:
+        sync = False
+        if not search_db_path().is_file():
+            return {
+                "ok": True,
+                "query": query,
+                "hits": [],
+                "total": 0,
+                "warnings": ["搜索索引不存在（只读模式）"],
+            }
+    project = str(project or "").strip()
+    if project:
+        found = find_project_doc(project)
+        if found:
+            project = str(found[1].get("name") or found[0].name)
+    fts_phrases: list[str] = []
+    like_terms: list[str] = []
+    for term in terms:
+        if len(term) >= 3:
+            fts_phrases.append(_fts_phrase(term))
+        else:
+            like_terms.append(term)
+    max_rows = max(1, min(int(limit or SEARCH_DEFAULT_LIMIT), 200))
+    # Give every bucket a share so a common term in session turns cannot
+    # crowd project or archive hits out before the caller's per-kind caps.
+    per_kind = max(2, (max_rows + 2) // 3)
+    order = (
+        " ORDER BY bm25(documents) LIMIT ? OFFSET ?"
+        if fts_phrases
+        else " ORDER BY COALESCE(at, '') DESC, rowid DESC LIMIT ? OFFSET ?"
+    )
+    last_error: Exception | None = None
+    for attempt in range(1 if readonly else 2):
+        conn = (
+            _open_readonly_search_db()
+            if readonly
+            else _open_search_db(rebuild or attempt > 0)
+        )
+        try:
+            if sync:
+                sync_search_index(conn)
+            where: list[str] = []
+            params: list = []
+            if project:
+                where.append("project = ?")
+                params.append(project)
+            if fts_phrases:
+                where.append("documents MATCH ?")
+                params.append(" AND ".join(fts_phrases))
+            for term in like_terms:
+                pattern = f"%{_like_escape(term.lower())}%"
+                # Only match text: session rows store the title as text, and
+                # archive rows already carry meaningful text; matching title
+                # would make a short term pull in unrelated rows of a project.
+                where.append("lower(text) LIKE ? ESCAPE '\\'")
+                params.append(pattern)
+            if not sync:
+                visible = [
+                    str(doc.get("name") or project_dir.name)
+                    for project_dir, doc in iter_project_docs()
+                    if not project_is_hidden(doc)
+                ]
+                if project and project not in visible:
+                    return {"ok": True, "query": query, "hits": [], "total": 0}
+                if visible:
+                    where.append(
+                        "project IN (" + ",".join("?" for _ in visible) + ")"
+                    )
+                    params.extend(visible)
+                else:
+                    return {"ok": True, "query": query, "hits": [], "total": 0}
+
+            def fetch(kind: str, take: int, offset: int = 0) -> list:
+                kind_where = [*where, "kind = ?"]
+                kind_params = [*params, kind, take, offset]
+                sql = (
+                    "SELECT project, source, session_id, title, at, text FROM documents WHERE "
+                    + " AND ".join(kind_where)
+                    + order
+                )
+                return conn.execute(sql, kind_params).fetchall()
+
+            buckets: dict[str, list] = {}
+            for kind in ("project", "session", "archive"):
+                buckets[kind] = fetch(kind, per_kind)
+            remaining = max_rows - sum(len(rows) for rows in buckets.values())
+            if remaining > 0:
+                for kind in ("project", "session", "archive"):
+                    if remaining <= 0:
+                        break
+                    if len(buckets[kind]) < per_kind:
+                        continue
+                    extra = fetch(kind, remaining, per_kind)
+                    buckets[kind].extend(extra)
+                    remaining -= len(extra)
+            hits: list[dict] = []
+            for kind in ("project", "session", "archive"):
+                hits.extend(_format_search_hit(row, terms) for row in buckets[kind])
+            hits = hits[:max_rows]
+            return {"ok": True, "query": query, "hits": hits, "total": len(hits)}
+        except sqlite3.DatabaseError as exc:
+            last_error = exc
+            message = str(exc).lower()
+            corrupt = any(
+                marker in message
+                for marker in (
+                    "malformed",
+                    "not a database",
+                    "corrupt",
+                    "no such table",
+                    "no such column",
+                )
+            )
+            if attempt == 0 and corrupt and not readonly:
+                continue
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    assert last_error is not None
+    raise last_error
+
+
+def purge_search_project(project_name: str) -> None:
+    """Remove one project's rows from the search cache (best effort)."""
+    if not search_db_path().is_file():
+        return
+    conn = None
+    try:
+        conn = _connect_search_db()
+        with conn:
+            conn.execute("DELETE FROM documents WHERE project = ?", (project_name,))
+            conn.execute("DELETE FROM meta WHERE key = ?", (f"proj:{project_name}",))
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def search_cmd(args) -> int:
+    readonly = bool(getattr(args, "readonly", False))
+    if readonly and args.rebuild:
+        if args.json:
+            emit_core(
+                core_error(
+                    "search",
+                    "invalid_args",
+                    "--readonly 不能和 --rebuild 同时使用。",
+                    hits=[],
+                    total=0,
+                )
+            )
+        else:
+            print("[失败] --readonly 不能和 --rebuild 同时使用。")
+        return EXIT_ERROR
+    try:
+        result = search_memory(
+            args.query,
+            project=args.project,
+            limit=args.limit,
+            rebuild=args.rebuild,
+            sync=(not args.no_sync) or args.rebuild,
+            readonly=readonly,
+        )
+        if not bool(getattr(args, "local_paths", False)):
+            roots = _all_project_workspace_roots()
+            for hit in result.get("hits") or []:
+                if isinstance(hit, dict) and isinstance(hit.get("text"), str):
+                    hit["text"] = sanitize_export_text(hit["text"], roots)
+    except Exception as exc:
+        if args.json:
+            emit_core(
+                core_error(
+                    "search", "search_failed", str(exc), hits=[], total=0
+                )
+            )
+        else:
+            print(f"[失败] 搜索失败：{exc}")
+        return EXIT_ERROR
+    if args.json:
+        payload = core_ok("search")
+        payload.update(result)
+        emit_core(payload)
+        return EXIT_OK
+    hits = result.get("hits") or []
+    if not hits:
+        if not args.quiet:
+            print("没有找到相关结果。")
+        return EXIT_OK
+    for hit in hits:
+        print(f"{hit.get('project', '')}｜{hit.get('text', '')}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------- verification
+
+
+def _verify_time_value(value: str) -> float:
+    try:
+        dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def _sorted_sessions_for_verify(sessions: list[dict]) -> list[dict]:
+    return sorted(
+        sessions,
+        key=lambda s: _verify_time_value(
+            str(s.get("last_at") or s.get("group_updated_at") or s.get("first_at") or "")
+        ),
+        reverse=True,
+    )
+
+
+def _verification_path_under(path: str, root: str) -> bool:
+    p = norm_path(path)
+    r = norm_path(root)
+    if not p or not r:
+        return False
+    return p == r or p.startswith(r.rstrip("/") + "/")
+
+
+def _run_git(workspace: str, args: list[str], timeout: float = VERIFY_GIT_TIMEOUT):
+    """Run one read-only git command. Returns (stdout_or_None, error)."""
+    cmd = [
+        "git",
+        "--no-optional-locks",
+        "-C",
+        workspace,
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "core.fsmonitor=false",
+        *args,
+    ]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")
+    }
+    env.update(
+        {
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "LC_ALL": "C",
+        }
+    )
+    kwargs = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(cmd, **kwargs)
+    except FileNotFoundError:
+        return None, "找不到 git"
+    except subprocess.TimeoutExpired:
+        return None, "git 命令超时"
+    except OSError as exc:
+        return None, f"git 命令失败：{exc}"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        return None, (detail[:200] if detail else f"git 退出码 {result.returncode}")
+    return (result.stdout or "").strip(), ""
+
+
+def git_snapshot(workspace: str, timeout: float = VERIFY_GIT_TIMEOUT) -> dict:
+    info = {
+        "is_git": False,
+        "git_branch": "",
+        "git_head": "",
+        "git_dirty": False,
+        "git_clean": None,
+        "git_error": "",
+        "git_state": "not_repo",
+    }
+    if not workspace or not os.path.isdir(workspace):
+        info["git_error"] = "工作目录不存在"
+        info["git_state"] = "error"
+        return info
+    inside, err = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"], timeout)
+    if inside is None:
+        if "not a git repository" in (err or "").lower():
+            return info
+        info["git_error"] = err or "无法执行 git"
+        info["git_state"] = "error"
+        return info
+    if inside.strip().lower() != "true":
+        return info
+    info["is_git"] = True
+    status, err = _run_git(
+        workspace,
+        ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
+        timeout,
+    )
+    if status is None:
+        info["git_error"] = err or "git status 失败"
+        info["git_state"] = "error"
+        return info
+    branch = ""
+    head = ""
+    dirty = False
+    for line in status.splitlines():
+        if line.startswith("# branch.head "):
+            value = line[len("# branch.head ") :].strip()
+            if value and not value.startswith("("):
+                branch = value
+        elif line.startswith("# branch.oid "):
+            value = line[len("# branch.oid ") :].strip()
+            if value and not value.startswith("("):
+                head = value[:7]
+        elif line and not line.startswith("#"):
+            dirty = True
+    info["git_branch"] = branch
+    info["git_head"] = head
+    info["git_dirty"] = dirty
+    info["git_clean"] = not dirty
+    info["git_state"] = "dirty" if dirty else "clean"
+    return info
+
+
+def select_verify_workspaces(
+    doc: dict,
+    sessions: list[dict],
+    cwd: str = "",
+    override: str = "",
+    session_id: str = "",
+) -> list[dict]:
+    candidates: list[tuple[str, str]] = []
+
+    def usable(path: str) -> str:
+        path = str(path or "").strip()
+        if not path or is_broad_workspace(path):
+            return ""
+        try:
+            return path if os.path.isdir(path) else ""
+        except OSError:
+            return ""
+
+    def push(path: str, source: str) -> None:
+        path = usable(path)
+        if not path:
+            return
+        key = norm_path(path)
+        if any(norm_path(existing) == key for existing, _ in candidates):
+            return
+        candidates.append((path, source))
+
+    group_paths: list[str] = []
+    for group in doc.get("groups") or []:
+        if isinstance(group, dict):
+            path = usable(str(group.get("workspace") or ""))
+            if path and not any(norm_path(path) == norm_path(existing) for existing in group_paths):
+                group_paths.append(path)
+
+    def relevant(path: str) -> str:
+        """A session/cwd directory counts only when it belongs to a project workspace."""
+        path = usable(path)
+        if not path:
+            return ""
+        if not group_paths:
+            return path
+        if any(_verification_path_under(path, group) for group in group_paths):
+            return path
+        return ""
+
+    if override:
+        push(override, "override")
+    if cwd:
+        push(relevant(cwd), "cwd")
+    ordered = _sorted_sessions_for_verify(sessions)
+    if session_id:
+        for session in ordered:
+            if str(session.get("session_id") or "") == session_id:
+                push(relevant(str(session.get("cwd") or "")), "session")
+                push(relevant(str(session.get("workspace") or "")), "session")
+                break
+    for session in ordered:
+        push(relevant(str(session.get("cwd") or "")), "session")
+        push(relevant(str(session.get("workspace") or "")), "session")
+    for group in group_paths:
+        push(group, "workspace")
+    return [{"path": path, "source": source} for path, source in candidates[:3]]
+
+
+def _sha256_file(path: Path, limit: int = VERIFY_HASH_MAX_BYTES) -> str:
+    digest = hashlib.sha256()
+    read = 0
+    with path.open("rb") as fh:
+        while read < limit:
+            chunk = fh.read(min(65536, limit - read))
+            if not chunk:
+                break
+            digest.update(chunk)
+            read += len(chunk)
+    return digest.hexdigest()
+
+
+def _verify_key_files(
+    state: dict, workspaces: list[dict], previous_baseline
+) -> tuple[list[str], dict, list[str], list[str]]:
+    ws_paths = [str(ws.get("path") or "") for ws in workspaces]
+
+    def resolve(raw: str) -> str:
+        if os.path.isabs(raw):
+            return raw
+        if not ws_paths:
+            return ""
+        for workspace in ws_paths:
+            candidate = str(Path(workspace) / raw)
+            if Path(candidate).exists():
+                return candidate
+        return str(Path(ws_paths[0]) / raw)
+
+    entries: list[str] = []
+    seen: set[str] = set()
+    for item in state.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        raw = str(item.get("path") or "").strip()
+        if not raw:
+            continue
+        resolved = resolve(raw)
+        if not resolved:
+            continue
+        key = norm_path(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(resolved)
+    inside = [
+        path for path in entries if any(_verification_path_under(path, ws) for ws in ws_paths)
+    ]
+    selected = (inside or entries)[:VERIFY_MAX_FILES]
+    baseline: dict = {}
+    missing: list[str] = []
+    changed: list[str] = []
+    prev = previous_baseline if isinstance(previous_baseline, dict) else {}
+    for raw in selected:
+        path = Path(raw)
+        key = norm_path(raw)
+        try:
+            if not path.is_file():
+                missing.append(raw)
+                continue
+            st = path.stat()
+        except OSError:
+            missing.append(raw)
+            continue
+        record = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        if st.st_size <= VERIFY_HASH_MAX_BYTES:
+            try:
+                record["sha256"] = _sha256_file(path)
+            except OSError:
+                pass
+        baseline[key] = record
+        previous = prev.get(key)
+        if isinstance(previous, dict):
+            if record.get("sha256") and previous.get("sha256"):
+                if record["sha256"] != previous["sha256"]:
+                    changed.append(raw)
+            elif (
+                previous.get("size") != record.get("size")
+                or previous.get("mtime_ns") != record.get("mtime_ns")
+            ):
+                changed.append(raw)
+    return selected, baseline, missing, changed
+
+
+def _expected_branch_for(workspace: str, sessions: list[dict]) -> str:
+    for session in sessions:
+        branch = str(session.get("git_branch") or "").strip()
+        if not branch or branch.upper() == "HEAD":
+            continue
+        source = str(session.get("cwd") or "") or str(session.get("workspace") or "")
+        if source and _verification_path_under(source, workspace):
+            return branch
+    return ""
+
+
+def _basename_list(paths: list[str], limit: int = 3) -> str:
+    names = [Path(path).name or path for path in paths[:limit]]
+    text = "、".join(names)
+    if len(paths) > limit:
+        text += f" 等 {len(paths)} 个"
+    return text
+
+
+def build_verification(
+    project_dir: Path,
+    doc: dict,
+    state: dict,
+    sessions: list[dict],
+    cwd: str = "",
+    override: str = "",
+    session_id: str = "",
+    timeout: float = VERIFY_GIT_TIMEOUT,
+    total_timeout: float = VERIFY_TOTAL_TIMEOUT,
+) -> dict:
+    workspaces = select_verify_workspaces(
+        doc, sessions, cwd=cwd, override=override, session_id=session_id
+    )
+    ordered_sessions = _sorted_sessions_for_verify(sessions)
+    previous = state.get("verification") if isinstance(state.get("verification"), dict) else {}
+    previous_workspaces: dict[str, dict] = {}
+    if isinstance(previous.get("workspaces"), list):
+        for item in previous.get("workspaces"):
+            if isinstance(item, dict):
+                key = norm_path(str(item.get("path") or ""))
+                if key:
+                    previous_workspaces[key] = item
+    selected_files, baseline, missing, changed = _verify_key_files(
+        state, workspaces, previous.get("file_baseline") if previous else {}
+    )
+    reasons: list[str] = []
+    if missing:
+        reasons.append(f"关键文件不存在：{_basename_list(missing)}")
+    if changed:
+        reasons.append(f"自上次核对后关键文件有改动：{_basename_list(changed)}")
+
+    workspaces_out: list[dict] = []
+    git_seen = False
+    git_failed = False
+    branch_mismatch = False
+    deadline = time.monotonic() + max(0.1, total_timeout)
+    for ws in workspaces:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            snap = {
+                "is_git": False,
+                "git_branch": "",
+                "git_head": "",
+                "git_dirty": False,
+                "git_error": "核对超时",
+                "git_state": "error",
+            }
+        else:
+            snap = git_snapshot(str(ws["path"]), min(timeout, remaining))
+        git_error = str(snap.get("git_error") or "")
+        if git_error:
+            git_failed = True
+            reasons.append(f"git 检查失败：{git_error}")
+        if snap.get("is_git"):
+            git_seen = True
+            expected = _expected_branch_for(str(ws["path"]), ordered_sessions)
+            current = str(snap.get("git_branch") or "")
+            if not git_error and expected and expected != current:
+                branch_mismatch = True
+                if current:
+                    reasons.append(f"当前分支 {current} 与最近会话记录的 {expected} 不一致")
+                else:
+                    reasons.append(
+                        f"当前分支无法确定（detached HEAD），最近会话记录为 {expected}"
+                    )
+            prev_ws = previous_workspaces.get(norm_path(str(ws["path"])))
+            current_head = str(snap.get("git_head") or "")
+            previous_head = (
+                str(prev_ws.get("git_head") or "")
+                if isinstance(prev_ws, dict)
+                else ""
+            )
+            head_changed = bool(
+                not git_error
+                and current_head
+                and previous_head
+                and current_head != previous_head
+            )
+            record = {
+                "path": ws["path"],
+                "source": ws["source"],
+                "is_git": True,
+                "git_branch": current,
+                "git_head": current_head,
+                "git_dirty": bool(snap.get("git_dirty")),
+                "git_expected_branch": expected,
+                "git_error": git_error,
+                "git_state": snap.get("git_state", ""),
+                "head_changed": head_changed,
+            }
+            if previous_head:
+                record["previous_git_head"] = previous_head
+            workspaces_out.append(record)
+        else:
+            workspaces_out.append(
+                {
+                    "path": ws["path"],
+                    "source": ws["source"],
+                    "is_git": False,
+                    "git_branch": "",
+                    "git_head": "",
+                    "git_dirty": False,
+                    "git_expected_branch": "",
+                    "git_error": git_error,
+                    "git_state": snap.get("git_state", ""),
+                    "head_changed": False,
+                }
+            )
+
+    if missing or changed or branch_mismatch or git_failed:
+        status, label = "stale", "待核对"
+    elif git_seen or selected_files:
+        status, label = "verified", "已验证"
+    else:
+        status, label = "unverifiable", "无法验证"
+        if not workspaces_out:
+            reasons.append("没有可核对的工作目录")
+        elif not reasons:
+            reasons.append("工作目录不是 git 仓库，也没有关键文件可核对")
+    reasons = list(dict.fromkeys(reasons))
+    git_workspaces = [ws for ws in workspaces_out if ws.get("is_git")]
+    git_dirty_any = any(bool(ws.get("git_dirty")) for ws in git_workspaces)
+    head_changed_any = any(bool(ws.get("head_changed")) for ws in git_workspaces)
+
+    if status == "verified":
+        parts: list[str] = []
+        git_parts: list[str] = []
+        for ws in workspaces_out:
+            if not ws.get("is_git"):
+                continue
+            name = Path(str(ws.get("path") or "")).name or str(ws.get("path") or "")
+            clean = "工作区有未提交改动" if ws.get("git_dirty") else "工作区干净"
+            bit = f"{name}：{ws.get('git_branch') or 'detached'} · {clean}"
+            if ws.get("git_head"):
+                bit += f" @{ws.get('git_head')}"
+            if ws.get("head_changed"):
+                bit += " · HEAD 较上次核对发生变化"
+            git_parts.append(bit)
+        if git_parts:
+            parts.append("；".join(git_parts[:2]))
+            if len(git_parts) > 2:
+                parts.append(f"等 {len(git_parts)} 个目录")
+        if selected_files:
+            parts.append(
+                f"关键文件 {len(selected_files) - len(missing)}/{len(selected_files)} 存在"
+            )
+        summary = " · ".join(parts) or "工作区检查通过"
+    else:
+        notes: list[str] = []
+        for ws in git_workspaces:
+            name = Path(str(ws.get("path") or "")).name or str(ws.get("path") or "")
+            if ws.get("head_changed"):
+                notes.append(f"{name}：HEAD 较上次核对发生变化")
+            if ws.get("git_dirty"):
+                notes.append(f"{name}：工作区有未提交改动")
+        summary = "；".join([*reasons, *dict.fromkeys(notes)]) or label
+
+    return {
+        "schema": VERIFY_SCHEMA,
+        "status": status,
+        "label": label,
+        "checked_at": now_iso(),
+        "summary": short(summary, 240),
+        "reasons": reasons[:8],
+        "git_dirty": git_dirty_any,
+        "head_changed": head_changed_any,
+        "workspaces": workspaces_out,
+        "files_checked": len(selected_files),
+        "files_missing": missing[:12],
+        "files_changed": changed[:12],
+        "file_baseline": baseline,
+        "session_id": session_id,
+    }
+
+
+def verification_display(record) -> str:
+    if not isinstance(record, dict):
+        return ""
+    label = str(record.get("label") or "无法验证").strip()
+    summary = str(record.get("summary") or "").strip()
+    if summary and summary != label:
+        return f"{label}：{summary}"
+    return label
+
+
+def carry_previous_verification(state: dict, state_path: Path) -> None:
+    previous = load_json(state_path)
+    if isinstance(previous, dict) and isinstance(previous.get("verification"), dict):
+        state["verification"] = previous["verification"]
+
+
+def verify_project(
+    project_name: str,
+    cwd: str = "",
+    session_id: str = "",
+    workspace: str = "",
+    quiet: bool = False,
+    json_mode: bool = False,
+    no_write: bool = False,
+    timeout: float = VERIFY_GIT_TIMEOUT,
+) -> int:
+    def emit_error(
+        message: str,
+        code: int = EXIT_ERROR,
+        error_code: str = "verify_failed",
+        skipped: bool = False,
+        reason: str = "",
+    ) -> int:
+        if json_mode:
+            emit_core(
+                core_error(
+                    "verify",
+                    error_code,
+                    message,
+                    skipped=skipped,
+                    reason=reason,
+                )
+            )
+        else:
+            print(f"[失败] {message}")
+        return code
+
+    found = find_project_doc(project_name)
+    if not found:
+        return emit_error(f"找不到项目「{project_name}」。", error_code="not_found")
+    project_dir, doc = found
+    name = str(doc.get("name") or project_dir.name)
+    state_path = project_dir / "state.json"
+    state = load_json(state_path)
+    if not isinstance(state, dict):
+        return emit_error(
+            f"项目「{name}」缺少 state.json。", error_code="missing_state"
+        )
+    sessions = load_project_sessions(project_dir)
+    try:
+        record = build_verification(
+            project_dir,
+            doc,
+            state,
+            sessions,
+            cwd=cwd,
+            override=workspace,
+            session_id=session_id,
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return emit_error(f"核对现场失败：{exc}")
+
+    if not no_write:
+        lock = acquire_capture_lock()
+        if lock is None:
+            if json_mode:
+                emit_core(
+                    core_error(
+                        "verify",
+                        "busy",
+                        "另一个捕获正在进行，请稍后重试。",
+                        skipped=True,
+                        reason="lock_busy",
+                    )
+                )
+            else:
+                print("[跳过] 另一个捕获正在进行，请稍后重试。")
+            return EXIT_SKIP
+        try:
+            doc_path = project_dir / "project.json"
+            fresh_doc = load_json(doc_path) if doc_path.is_file() else None
+            if not isinstance(fresh_doc, dict):
+                message = "项目已被删除或改名，跳过核对。"
+                if json_mode:
+                    emit_core(
+                        core_error(
+                            "verify",
+                            "project_gone",
+                            message,
+                            skipped=True,
+                            reason="project_gone",
+                        )
+                    )
+                else:
+                    print(f"[跳过] {message}")
+                return EXIT_SKIP
+            fresh_name = str(fresh_doc.get("name") or project_dir.name)
+            if norm_name(fresh_name) != norm_name(name):
+                message = "项目已被改名，跳过核对。"
+                if json_mode:
+                    emit_core(
+                        core_error(
+                            "verify",
+                            "project_renamed",
+                            message,
+                            skipped=True,
+                            reason="project_renamed",
+                        )
+                    )
+                else:
+                    print(f"[跳过] {message}")
+                return EXIT_SKIP
+            fresh = load_json(state_path)
+            if not isinstance(fresh, dict):
+                return emit_error(
+                    f"项目「{fresh_name}」缺少 state.json。",
+                    error_code="missing_state",
+                )
+            fresh["verification"] = record
+            groups = ensure_group_ids(
+                [
+                    group
+                    for group in fresh_doc.get("groups") or []
+                    if isinstance(group, dict)
+                ],
+                fresh_name,
+            )
+            session_rows = (
+                fresh.get("sessions") if isinstance(fresh.get("sessions"), list) else []
+            )
+            manual, manual_problem = read_manual_for_rebuild(
+                project_dir / "brief.md"
+            )
+            handoff = None
+            if not manual_problem:
+                handoff = render_handoff(
+                    fresh_name, groups, session_rows, fresh, manual=manual
+                )
+            atomic_write_json(state_path, fresh)
+            if handoff is not None:
+                atomic_write_text(project_dir / "handoff.md", handoff)
+        except Exception as exc:
+            return emit_error(f"保存核对结果失败：{exc}")
+        finally:
+            release_capture_lock(lock)
+
+    if json_mode:
+        emit_core(
+            core_ok(
+                "verify",
+                project=name,
+                status=record.get("status", ""),
+                label=record.get("label", ""),
+                summary=record.get("summary", ""),
+                verification=record,
+            )
+        )
+    elif not quiet:
+        print(f"[完成] {name}：{record.get('label', '')}（{record.get('summary', '')}）")
+    return EXIT_OK
 
 
 def merge_captured_sessions(sessions: list[dict], captured: list[dict]) -> list[dict]:
@@ -2248,6 +4089,7 @@ def rebuild_project(
     *,
     drop_ids: tuple[str, ...] | list[str] = (),
     add_ids: tuple[str, ...] | list[str] = (),
+    quiet: bool = False,
 ) -> tuple[str, list[dict], dict]:
     """Rewrite state/brief/changelog after a membership change.
 
@@ -2262,6 +4104,7 @@ def rebuild_project(
     )
     sessions = load_project_sessions(project_dir)
     state = build_state(name, groups, sessions)
+    carry_previous_verification(state, project_dir / "state.json")
     aliases = sorted(
         {
             clean_alias(alias)
@@ -2274,9 +4117,15 @@ def rebuild_project(
     )
 
     brief_path = project_dir / "brief.md"
-    brief = render_brief(name, groups, sessions, state, read_manual(brief_path))
+    manual, manual_problem = read_manual_for_rebuild(brief_path)
+    if manual_problem:
+        if not quiet:
+            print(f"[警告] {manual_problem}")
+        brief = None
+    else:
+        brief = render_brief(name, groups, sessions, state, manual)
     changelog = render_changelog(name, sessions)
-    handoff = render_handoff(name, groups, sessions, state)
+    handoff = render_handoff(name, groups, sessions, state, manual=manual)
 
     drop = {str(item) for item in drop_ids}
     session_ids = [
@@ -2302,7 +4151,8 @@ def rebuild_project(
     }
     atomic_write_json(project_dir / "project.json", project_doc)
     atomic_write_json(project_dir / "state.json", state)
-    atomic_write_text(brief_path, brief)
+    if brief is not None:
+        atomic_write_text(brief_path, brief)
     atomic_write_text(project_dir / "handoff.md", handoff)
     atomic_write_text(project_dir / "changelog.md", changelog)
     update_index(name, state, project_dir)
@@ -2388,14 +4238,22 @@ def migrate_project(project_name: str, dry_run: bool) -> int:
         merge_project_groups(group_meta, existing_project), project_name
     )
     state = build_state(project_name, group_meta, sessions)
+    carry_previous_verification(state, project_dir / "state.json")
 
     brief_path = project_dir / "brief.md"
-    manual = read_manual(brief_path) if not dry_run else (
-        read_manual(brief_path) or DEFAULT_MANUAL
+    manual_read, manual_problem = read_manual_for_rebuild(brief_path)
+    if manual_problem:
+        print(f"[警告] {manual_problem}")
+    manual = manual_read if not dry_run else (manual_read or DEFAULT_MANUAL)
+    brief = (
+        None
+        if manual_problem
+        else render_brief(project_name, group_meta, sessions, state, manual)
     )
-    brief = render_brief(project_name, group_meta, sessions, state, manual)
     changelog = render_changelog(project_name, sessions)
-    handoff = render_handoff(project_name, group_meta, sessions, state)
+    handoff = render_handoff(
+        project_name, group_meta, sessions, state, manual=manual_read
+    )
 
     if dry_run:
         print(f"=== 迁移预览：{project_name}（未写入任何文件）===")
@@ -2413,13 +4271,14 @@ def migrate_project(project_name: str, dry_run: bool) -> int:
                 f"{' ｜ 缺 transcript' if session.get('missing_transcript') else ''}"
             )
         print(
-            f"\nbrief.md：{len(brief)} 字符 ｜ handoff.md：{len(handoff)} 字符"
+            f"\nbrief.md：{len(brief) if brief is not None else 0} 字符 ｜ "
+            f"handoff.md：{len(handoff)} 字符"
             f" ｜ changelog.md：{len(changelog)} 字符"
         )
         print(f"目标：{short(state.get('goal',''), 200)}")
         print(f"待办：{len(state.get('todos') or [])} 条 ｜ 决策：{len(state.get('decisions') or [])} 条 ｜ 文件：{len(state.get('files') or [])} 个")
         print("\n--- brief.md 预览 ---\n")
-        print(brief)
+        print(brief if brief is not None else "（保留原 brief.md，不重写）")
         return 0
 
     if not (DATA_DIR / "config.json").exists():
@@ -2450,7 +4309,8 @@ def migrate_project(project_name: str, dry_run: bool) -> int:
     }
     atomic_write_json(project_dir / "project.json", project_doc)
     atomic_write_json(project_dir / "state.json", state)
-    atomic_write_text(project_dir / "brief.md", brief)
+    if brief is not None:
+        atomic_write_text(project_dir / "brief.md", brief)
     atomic_write_text(project_dir / "handoff.md", handoff)
     atomic_write_text(project_dir / "changelog.md", changelog)
     for session in sessions:
@@ -2462,7 +4322,10 @@ def migrate_project(project_name: str, dry_run: bool) -> int:
     update_index(display_name, state, project_dir)
 
     print(f"[完成] 已生成 {project_dir}")
-    print(f"  brief.md     {len(brief)} 字符")
+    if brief is not None:
+        print(f"  brief.md     {len(brief)} 字符")
+    else:
+        print("  brief.md     保留原文件（未重写）")
     print(f"  state.json   {len(state.get('sessions') or [])} 个会话")
     print(f"  changelog.md {len(sessions)} 条记录")
     return 0
@@ -2601,15 +4464,15 @@ def drop_archived_link(project_dir: Path, session_id: str) -> None:
     atomic_write_json(project_dir / "project.json", doc)
 
 
-def resolve_capture_project(session_id: str, cwd: str) -> tuple[Path, dict] | None:
-    """Find the project a live session belongs to: link, id, then workspace."""
-    links = load_json(DATA_DIR / "links.json")
-    if isinstance(links, dict):
+def resolve_capture_match(session_id: str, cwd: str):
+    """Capture-side resolution (allows private); returns (kind, dir, doc)."""
+    links, _links_error = load_links_doc()
+    if links:
         link = (links.get("links") or {}).get(session_id)
         if isinstance(link, dict) and link.get("project"):
             found = find_project_doc(str(link["project"]))
             if found and not is_archived(found[1]):
-                return found
+                return "link", found[0], found[1]
 
     best: tuple[str, Path, dict] | None = None
     for project_dir, doc in iter_project_docs():
@@ -2621,7 +4484,7 @@ def resolve_capture_project(session_id: str, cwd: str) -> tuple[Path, dict] | No
         if best is None or stamp > best[0]:
             best = (stamp, project_dir, doc)
     if best:
-        return best[1], best[2]
+        return "session", best[1], best[2]
 
     cwd_norm = norm_path(cwd)
     if cwd_norm:
@@ -2649,8 +4512,450 @@ def resolve_capture_project(session_id: str, cwd: str) -> tuple[Path, dict] | No
                     best = (stamp, project_dir, doc)
                     best_length = len(workspace)
         if best:
-            return best[1], best[2]
+            return "cwd", best[1], best[2]
     return None
+
+
+def resolve_capture_project(session_id: str, cwd: str) -> tuple[Path, dict] | None:
+    """Find the project a live session belongs to: link, id, then workspace."""
+    found = resolve_capture_match(session_id, cwd)
+    return (found[1], found[2]) if found else None
+
+
+# ---------------------------------------------------------------- panel resolve / prompt match
+
+_JS_WS_RE = re.compile(r"[\s﻿]+")
+_HAN_RUN_RE = re.compile(r"[㐀-鿿]{3,}")
+_LATIN_RE = re.compile(r"[a-z0-9]")
+
+
+def _prompt_normalize(text: str) -> str:
+    return _JS_WS_RE.sub("", str(text or "")).lower()
+
+
+def _prompt_boundary_ok(text: str, start: int, end: int) -> bool:
+    if start > 0:
+        prev = text[start - 1]
+        if _LATIN_RE.fullmatch(prev):
+            return False
+        if prev in "-_" and start > 1 and _LATIN_RE.fullmatch(text[start - 2]):
+            return False
+    if end < len(text):
+        nxt = text[end]
+        if _LATIN_RE.fullmatch(nxt):
+            return False
+        if nxt in "-_" and end + 1 < len(text) and _LATIN_RE.fullmatch(text[end + 1]):
+            return False
+    return True
+
+
+def _find_occurrences(text: str, needle: str) -> list[int]:
+    out: list[int] = []
+    if not needle:
+        return out
+    start = 0
+    while start <= len(text) - len(needle):
+        at = text.find(needle, start)
+        if at < 0:
+            break
+        out.append(at)
+        start = at + 1
+    return out
+
+
+def _han_prefix_of(keyword: str) -> str:
+    match = _HAN_RUN_RE.search(keyword)
+    return match.group(0)[:3] if match else ""
+
+
+def _prompt_entry_hits(keywords: list[str], text: str) -> list[dict]:
+    hits: list[dict] = []
+    seen: set[str] = set()
+    for raw_keyword in keywords:
+        keyword = _prompt_normalize(raw_keyword)
+        if not keyword or keyword in seen:
+            continue
+        seen.add(keyword)
+        has_latin = bool(_LATIN_RE.search(keyword))
+        minimum = 2 if has_latin else 3
+        if len(keyword) < minimum:
+            continue
+        short_latin = has_latin and len(keyword) <= 2
+        for at in _find_occurrences(text, keyword):
+            if has_latin and not _prompt_boundary_ok(
+                text, at, at + len(keyword)
+            ):
+                continue
+            hits.append(
+                {
+                    "tier": "fuzzy" if short_latin else "exact",
+                    "keyword": keyword,
+                    "matched": keyword,
+                    "length": len(keyword),
+                    "start": at,
+                    "end": at + len(keyword),
+                    "rank": 2 if short_latin else 3,
+                }
+            )
+        prefix = _han_prefix_of(keyword)
+        if prefix and prefix != keyword:
+            for at in _find_occurrences(text, prefix):
+                hits.append(
+                    {
+                        "tier": "fuzzy",
+                        "keyword": keyword,
+                        "matched": prefix,
+                        "length": len(prefix),
+                        "start": at,
+                        "end": at + len(prefix),
+                        "rank": 1,
+                    }
+                )
+    return hits
+
+
+def _prompt_better(a: dict, b: dict) -> bool:
+    if a["rank"] != b["rank"]:
+        return a["rank"] > b["rank"]
+    return a["length"] > b["length"]
+
+
+def _prompt_best_of(hits: list[dict]) -> dict | None:
+    best = None
+    for hit in hits:
+        if best is None or _prompt_better(hit, best):
+            best = hit
+    return best
+
+
+def match_prompt_projects(inputs: list[dict], prompt: str) -> dict:
+    """Port of hooks/project-match.ts matchPromptProjects (same rules)."""
+    text = _prompt_normalize(prompt)
+    if not text:
+        return {"kind": "none", "hits": []}
+    all_hits: list[list[dict]] = []
+    chosen: list[tuple[int, dict]] = []
+    for index, item in enumerate(inputs):
+        hits = _prompt_entry_hits(list(item.get("keywords") or []), text)
+        all_hits.append(hits)
+        best = _prompt_best_of(hits)
+        if best is not None:
+            chosen.append((index, best))
+    if not chosen:
+        return {"kind": "none", "hits": []}
+
+    kept: list[tuple[int, dict]] = []
+    for index, raw in chosen:
+        contained = False
+        for other, spans in enumerate(all_hits):
+            if other == index:
+                continue
+            for span in spans:
+                if span["length"] <= raw["length"]:
+                    continue
+                if span["start"] <= raw["start"] and span["end"] >= raw["end"]:
+                    contained = True
+                    break
+            if contained:
+                break
+        if not contained:
+            kept.append((index, raw))
+
+    hits = []
+    for index, raw in kept:
+        hits.append(
+            {
+                "index": index,
+                "name": str(inputs[index].get("name") or ""),
+                "tier": raw["tier"],
+                "keyword": raw["keyword"],
+                "matched": raw["matched"],
+                "length": raw["length"],
+                "start": raw["start"],
+                "end": raw["end"],
+            }
+        )
+    if len(hits) == 1:
+        return {"kind": "unique", "hits": hits}
+    if len(hits) > 1:
+        return {"kind": "ambiguous", "hits": hits}
+    return {"kind": "none", "hits": []}
+
+
+def _project_last_active(project_dir: Path, doc: dict) -> str:
+    state = load_json(project_dir / "state.json", {})
+    sessions = state.get("sessions") if isinstance(state, dict) else []
+    if isinstance(sessions, list) and sessions and isinstance(sessions[0], dict):
+        value = str(sessions[0].get("last_at") or "")
+        if value:
+            return value
+    return str(doc.get("updated_at") or "")
+
+
+def _iso_time_value(value: str) -> float:
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return dt.timestamp()
+    except Exception:
+        return 0.0
+
+
+def collect_panel_projects(
+    session_id: str = "", include_hidden: bool = False
+) -> list[dict]:
+    """Projects for panel-style matching (hidden projects skipped by default)."""
+    entries: list[dict] = []
+    projects_dir = DATA_DIR / "projects"
+    if not projects_dir.is_dir():
+        return entries
+    for project_json in sorted(projects_dir.glob("*/project.json")):
+        doc = load_json(project_json)
+        if not isinstance(doc, dict):
+            continue
+        if not include_hidden and project_is_hidden(doc):
+            continue
+        project_dir = project_json.parent
+        dir_name = project_dir.name
+        name = str(doc.get("name") or dir_name)
+        raw_names: list[str] = [name]
+        for alias in doc.get("aliases") or []:
+            cleaned = clean_alias(alias)
+            if cleaned:
+                raw_names.append(cleaned)
+        raw_names.extend(project_group_names(doc))
+        raw_names.append(dir_name)
+        match_names: list[str] = []
+        seen_names: set[str] = set()
+        for item in raw_names:
+            key = str(item).strip().lower()
+            if key and key not in seen_names:
+                seen_names.add(key)
+                match_names.append(str(item))
+        keywords: list[str] = []
+        seen_keywords: set[str] = set()
+        for item in raw_names:
+            normalized = _prompt_normalize(item)
+            if len(normalized) < 2 or normalized in seen_keywords:
+                continue
+            seen_keywords.add(normalized)
+            keywords.append(normalized)
+        last_active = _project_last_active(project_dir, doc)
+        removed = bool(session_id) and (
+            project_dir / "removed" / f"{session_id}.json"
+        ).is_file()
+        entries.append(
+            {
+                "dir": project_dir,
+                "doc": doc,
+                "dir_name": dir_name,
+                "name": name,
+                "match_names": match_names,
+                "keywords": keywords,
+                "last_active": last_active,
+                "last_active_value": _iso_time_value(last_active),
+                "removed": removed,
+                "hidden": bool(project_is_hidden(doc)),
+                "private": bool(doc.get("private")),
+                "archived": bool(doc.get("archived")),
+            }
+        )
+    entries.sort(key=lambda item: (-item["last_active_value"], item["name"]))
+    return entries
+
+
+def _panel_find_by_name(entries: list[dict], wanted: str) -> dict | None:
+    key = str(wanted or "").strip().lower()
+    if not key:
+        return None
+    exact = [
+        entry
+        for entry in entries
+        if any(str(name).strip().lower() == key for name in entry["match_names"])
+    ]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        return None
+    partial = [
+        entry
+        for entry in entries
+        if any(key in str(name).strip().lower() for name in entry["match_names"])
+    ]
+    return partial[0] if len(partial) == 1 else None
+
+
+def _empty_match() -> dict:
+    return {
+        "kind": "none",
+        "project": "",
+        "path": "",
+        "hidden": False,
+        "private": False,
+        "archived": False,
+        "missing_name": "",
+    }
+
+
+def _entry_match(kind: str, entry: dict) -> dict:
+    return {
+        "kind": kind,
+        "project": entry["name"],
+        "path": entry["dir"].relative_to(DATA_DIR).as_posix(),
+        "hidden": False,
+        "private": bool(entry["doc"].get("private")),
+        "archived": bool(entry["doc"].get("archived")),
+        "missing_name": "",
+    }
+
+
+def resolve_project_info(
+    session_id: str = "",
+    cwd: str = "",
+    prompt: str = "",
+    mode: str = "panel",
+) -> dict:
+    """Read-only project resolution for the Core API.
+
+    mode=panel mirrors the plugin panels: private/archived projects are hidden,
+    removed/ markers block every automatic path, and prompt matching runs when
+    link/session/cwd found nothing. mode=capture mirrors capture ownership:
+    private projects still resolve, removed/ only blocks workspace matching.
+    """
+    session_id = str(session_id or "").strip()
+    cwd = str(cwd or "")
+    result = {
+        "session_id": session_id,
+        "cwd": cwd,
+        "mode": mode,
+        "match": _empty_match(),
+        "prompt": {"kind": "none", "hits": []},
+        "candidates": [],
+        "removed_in": [],
+        "links_error": "",
+        "warnings": [],
+    }
+    links, links_error = load_links_doc()
+    result["links_error"] = links_error
+    if links_error:
+        result["warnings"].append("links.json 解析失败，本次忽略关联记录。")
+
+    if mode == "capture":
+        found = resolve_capture_match(session_id, cwd)
+        if found:
+            kind, project_dir, doc = found
+            result["match"] = {
+                "kind": kind,
+                "project": str(doc.get("name") or project_dir.name),
+                "path": project_dir.relative_to(DATA_DIR).as_posix(),
+                "hidden": bool(project_is_hidden(doc)),
+                "private": bool(doc.get("private")),
+                "archived": bool(doc.get("archived")),
+                "missing_name": "",
+            }
+        return result
+
+    entries = collect_panel_projects(session_id)
+    result["removed_in"] = [entry["name"] for entry in entries if entry["removed"]]
+    matched: dict | None = None
+    matched_kind = ""
+
+    if session_id and links:
+        link = (links.get("links") or {}).get(session_id)
+        if isinstance(link, dict):
+            wanted = str(link.get("project") or "")
+            if wanted:
+                entry = _panel_find_by_name(entries, wanted)
+                if entry is not None:
+                    if not entry["removed"]:
+                        matched = entry
+                        matched_kind = "link"
+                    # A stale link left behind after a removal must not
+                    # re-inject the project; fall through to session/cwd.
+                else:
+                    result["match"] = {
+                        **_empty_match(),
+                        "kind": "link",
+                        "missing_name": wanted,
+                    }
+                    matched_kind = "linked-missing"
+
+    if matched is None and matched_kind != "linked-missing":
+        if session_id:
+            best = None
+            for entry in entries:
+                if entry["removed"]:
+                    continue
+                ids = [str(item) for item in entry["doc"].get("session_ids") or []]
+                if session_id not in ids:
+                    continue
+                if (
+                    best is None
+                    or entry["last_active_value"] > best["last_active_value"]
+                ):
+                    best = entry
+            if best is not None:
+                matched = best
+                matched_kind = "session"
+
+        if matched is None and norm_path(cwd):
+            cwd_norm = norm_path(cwd)
+            best = None
+            best_length = -1
+            for entry in entries:
+                if entry["removed"]:
+                    continue
+                for group in entry["doc"].get("groups") or []:
+                    if not isinstance(group, dict):
+                        continue
+                    workspace = norm_path(group.get("workspace") or "")
+                    if not workspace or is_broad_workspace(workspace):
+                        continue
+                    if (
+                        cwd_norm != workspace
+                        and not cwd_norm.startswith(workspace + "/")
+                    ):
+                        continue
+                    if len(workspace) > best_length or (
+                        len(workspace) == best_length
+                        and best is not None
+                        and entry["last_active_value"] > best["last_active_value"]
+                    ):
+                        best = entry
+                        best_length = len(workspace)
+            if best is not None:
+                matched = best
+                matched_kind = "cwd"
+
+    if matched is not None:
+        result["match"] = _entry_match(matched_kind, matched)
+    if matched is None and prompt:
+        # The plugin tries prompt matching when no link/session/cwd matched,
+        # including a stale link whose project no longer exists.
+        pool = [entry for entry in entries if not entry["removed"]]
+        inputs = [{"name": entry["name"], "keywords": entry["keywords"]} for entry in pool]
+        prompt_result = match_prompt_projects(inputs, prompt)
+        hits = []
+        for hit in prompt_result["hits"]:
+            entry = pool[int(hit["index"])]
+            hits.append(
+                {
+                    "project": entry["name"],
+                    "tier": hit["tier"],
+                    "keyword": hit["keyword"],
+                    "matched": hit["matched"],
+                    "length": hit["length"],
+                    "start": hit["start"],
+                    "end": hit["end"],
+                }
+            )
+        result["prompt"] = {"kind": prompt_result["kind"], "hits": hits}
+        result["candidates"] = [hit["project"] for hit in hits]
+    return result
 
 
 def acquire_capture_lock() -> tuple[Path, object] | None:
@@ -2773,6 +5078,7 @@ def capture_session(
     event: str = "",
     force: bool = False,
     quiet: bool = False,
+    json_mode: bool = False,
 ) -> int:
     """Update one project archive from a live session's transcript.
 
@@ -2783,49 +5089,148 @@ def capture_session(
     project or with a stale marker.
     """
     def say(text: str) -> None:
-        if not quiet:
+        if not quiet and not json_mode:
             print(text)
+
+    warnings: list[str] = []
+    current_project = ""
+    current_path = ""
+
+    def finish(
+        code: int,
+        *,
+        reason: str = "",
+        error: str = "",
+        error_code: str = "",
+        status: str = "captured",
+        sessions_count: int = 0,
+        human_turns: int = 0,
+        updated_at: str = "",
+    ) -> int:
+        if not json_mode:
+            return code
+        if code == EXIT_OK:
+            emit_core(
+                core_ok(
+                    "capture",
+                    status="captured",
+                    skipped=False,
+                    reason="",
+                    project=current_project,
+                    path=current_path,
+                    session_id=session_id,
+                    event=event,
+                    sessions=sessions_count,
+                    human_turns=human_turns,
+                    updated_at=updated_at,
+                    warnings=warnings,
+                )
+            )
+        else:
+            payload = core_error(
+                "capture",
+                error_code or reason or "capture_failed",
+                error,
+                skipped=(code == EXIT_SKIP),
+                reason=reason,
+                warnings=warnings,
+                session_id=session_id,
+                event=event,
+                project=current_project,
+                path=current_path,
+            )
+            if status:
+                payload["status"] = status
+            emit_core(payload)
+        return code
 
     session_id = (session_id or "").strip()
     if not session_id:
         say("[跳过] 没有会话 id。")
-        return EXIT_SKIP
+        return finish(
+            EXIT_SKIP,
+            reason="no_session",
+            error="没有会话 id。",
+            error_code="no_session",
+            status="skipped",
+        )
 
     transcript = Path(transcript_path) if transcript_path else find_transcript(session_id)
     if transcript is None or not transcript.is_file():
         say(f"[跳过] 找不到会话 {session_id[:8]} 的 transcript。")
-        return EXIT_SKIP
+        return finish(
+            EXIT_SKIP,
+            reason="transcript_missing",
+            error=f"找不到会话 {session_id[:8]} 的 transcript。",
+            error_code="transcript_missing",
+            status="skipped",
+        )
 
     lock = acquire_capture_lock()
     if lock is None:
         say("[跳过] 另一个捕获正在进行，请稍后重试。")
-        return EXIT_SKIP
+        return finish(
+            EXIT_SKIP,
+            reason="lock_busy",
+            error="另一个捕获正在进行，请稍后重试。",
+            error_code="busy",
+            status="skipped",
+        )
 
     try:
         try:
             stat = transcript.stat()
         except OSError as exc:
             say(f"[跳过] 读取 transcript 失败：{exc}")
-            return EXIT_SKIP
+            return finish(
+                EXIT_SKIP,
+                reason="transcript_unreadable",
+                error=f"读取 transcript 失败：{exc}",
+                error_code="io_error",
+                status="skipped",
+            )
 
         # Resolve after taking the lock: a move that just finished must win.
         if project_name:
             project = find_project_doc(project_name)
             if not project:
                 say(f"[跳过] 找不到项目「{project_name}」。")
-                return EXIT_SKIP
+                return finish(
+                    EXIT_SKIP,
+                    reason="project_not_found",
+                    error=f"找不到项目「{project_name}」。",
+                    error_code="project_not_found",
+                    status="skipped",
+                )
         else:
             project = resolve_capture_project(session_id, cwd)
             if not project:
                 say(f"[跳过] 会话 {session_id[:8]} 未归属任何项目。")
-                return EXIT_SKIP
+                return finish(
+                    EXIT_SKIP,
+                    reason="unowned",
+                    error=f"会话 {session_id[:8]} 未归属任何项目。",
+                    error_code="unowned",
+                    status="skipped",
+                )
         project_dir, project_doc = project
+        current_project = str(project_doc.get("name") or project_dir.name)
+        current_path = project_dir.relative_to(DATA_DIR).as_posix()
         if is_archived(project_doc):
             say(
                 f"[跳过] 项目「{project_doc.get('name') or project_dir.name}」"
                 "已归档，未自动捕获；先 /mem archive <项目> off 再继续。"
             )
-            return EXIT_SKIP
+            return finish(
+                EXIT_SKIP,
+                reason="archived",
+                error=(
+                    f"项目「{project_doc.get('name') or project_dir.name}」"
+                    "已归档，未自动捕获；先 /mem archive <项目> off 再继续。"
+                ),
+                error_code="archived",
+                status="skipped",
+            )
         sessions_dir = project_dir / "sessions"
 
         def load_session_records() -> dict[str, dict]:
@@ -2853,7 +5258,13 @@ def capture_session(
         records = load_session_records()
         if already_captured(records.get(session_id) or {}):
             say(f"[跳过] transcript 未变化：{session_id[:8]}")
-            return EXIT_SKIP
+            return finish(
+                EXIT_SKIP,
+                reason="unchanged",
+                error=f"transcript 未变化：{session_id[:8]}",
+                error_code="unchanged",
+                status="skipped",
+            )
 
         previous = records.get(session_id) or {}
         record = parse_transcript(transcript)
@@ -2909,6 +5320,7 @@ def capture_session(
             reverse=True,
         )
         state = build_state(name, groups, sessions)
+        carry_previous_verification(state, project_dir / "state.json")
         aliases = sorted(
             {
                 clean_alias(alias)
@@ -2921,9 +5333,17 @@ def capture_session(
         )
 
         brief_path = project_dir / "brief.md"
-        brief = render_brief(name, groups, sessions, state, read_manual(brief_path))
+        manual, manual_problem = read_manual_for_rebuild(brief_path)
+        if manual_problem:
+            if json_mode:
+                warnings.append(manual_problem)
+            else:
+                say(f"[警告] {manual_problem}")
+            brief = None
+        else:
+            brief = render_brief(name, groups, sessions, state, manual)
         changelog = render_changelog(name, sessions)
-        handoff = render_handoff(name, groups, sessions, state)
+        handoff = render_handoff(name, groups, sessions, state, manual=manual)
 
         ordered_ids = [
             str(item.get("session_id"))
@@ -2949,7 +5369,8 @@ def capture_session(
         sessions_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_json(project_dir / "project.json", project_doc)
         atomic_write_json(project_dir / "state.json", state)
-        atomic_write_text(brief_path, brief)
+        if brief is not None:
+            atomic_write_text(brief_path, brief)
         atomic_write_text(project_dir / "handoff.md", handoff)
         atomic_write_text(project_dir / "changelog.md", changelog)
         atomic_write_json(
@@ -2957,8 +5378,28 @@ def capture_session(
             {"version": VERSION, **record},
         )
         update_index(name, state, project_dir)
+        if search_db_path().is_file():
+            try:
+                sync_search_index()
+            except Exception:
+                pass
     except Exception as exc:  # a hook must never break the turn
         say(f"[失败] 更新项目档案失败：{exc}")
+        if json_mode:
+            emit_core(
+                core_error(
+                    "capture",
+                    "internal",
+                    f"更新项目档案失败：{exc}",
+                    skipped=False,
+                    reason="error",
+                    warnings=warnings,
+                    session_id=session_id,
+                    event=event,
+                    project=current_project,
+                    path=current_path,
+                )
+            )
         return EXIT_ERROR
     finally:
         release_capture_lock(lock)
@@ -2968,7 +5409,12 @@ def capture_session(
         f"{(record.get('counts') or {}).get('human', 0)} · "
         f"{len(sessions)} 个会话"
     )
-    return EXIT_OK
+    return finish(
+        EXIT_OK,
+        sessions_count=len(sessions),
+        human_turns=(record.get("counts") or {}).get("human", 0),
+        updated_at=state.get("updated_at", ""),
+    )
 
 
 def move_session(
@@ -2978,6 +5424,7 @@ def move_session(
     quiet: bool = False,
     no_capture: bool = False,
     record: bool = True,
+    auto: bool = False,
 ) -> int:
     """Make `project_name` the one project that owns a session.
 
@@ -3021,6 +5468,41 @@ def move_session(
             say(f"[失败] {link_error}，未改动任何文件。")
             return EXIT_ERROR
         previous_link = links["links"].get(session_id)
+
+        if auto:
+            # Automatic claims only adopt a session nobody owns yet. A link or
+            # archive owned by another project (including private/archived ones
+            # hidden from the index) or a removed marker must not be taken over.
+            if isinstance(previous_link, dict):
+                linked_project = str(previous_link.get("project") or "")
+                if linked_project and linked_project != target_name:
+                    say(
+                        f"[跳过] 会话 {session_id[:8]} 已关联「{linked_project}」，"
+                        "自动认领不迁移。"
+                    )
+                    return EXIT_SKIP
+            owners_elsewhere = [
+                str(doc.get("name") or project_dir.name)
+                for project_dir, doc in projects_holding_session(session_id)
+                if project_dir != target_dir
+            ]
+            if owners_elsewhere:
+                say(
+                    f"[跳过] 会话 {session_id[:8]} 已有归属"
+                    f"（{'、'.join(owners_elsewhere)}），自动认领不迁移。"
+                )
+                return EXIT_SKIP
+            removed_anywhere = [
+                project_dir.name
+                for project_dir, _doc in iter_project_docs()
+                if (project_dir / "removed" / f"{session_id}.json").is_file()
+            ]
+            if removed_anywhere:
+                say(
+                    f"[跳过] 会话 {session_id[:8]} 已被移出"
+                    f"（{'、'.join(removed_anywhere)}），自动认领不迁移。"
+                )
+                return EXIT_SKIP
 
         owners = projects_holding_session(session_id)
         target_archive = target_dir / "sessions" / f"{session_id}.json"
@@ -3453,11 +5935,13 @@ def refresh_handoffs() -> tuple[int, list[str]]:
             failed.append(str(doc.get("name") or project_dir.name))
             continue
         name = str(doc.get("name") or project_dir.name)
+        manual, _manual_problem = read_manual_for_rebuild(project_dir / "brief.md")
         text = render_handoff(
             name,
             list(doc.get("groups") or []),
             list(state.get("sessions") or []),
             state,
+            manual=manual,
         )
         atomic_write_text(project_dir / "handoff.md", text)
         refreshed += 1
@@ -3519,6 +6003,8 @@ def set_project_private(
         if not isinstance(state, dict):
             state = build_state(resolved, doc.get("groups") or [], [])
         update_index(resolved, state, project_dir)
+        if enabled:
+            purge_search_project(resolved)
     except Exception as exc:
         print(f"[失败] 修改私密标记失败：{exc}")
         return EXIT_ERROR
@@ -4014,6 +6500,8 @@ def set_project_manual(
     text: str = "",
     quiet: bool = False,
     record: bool = True,
+    json_mode: bool = False,
+    redacted: bool = False,
 ) -> int:
     """Show or edit the hand-written MANUAL block in a project's brief.md.
 
@@ -4021,6 +6509,42 @@ def set_project_manual(
     and append require text, clear restores the built-in placeholder. Every
     write is undoable, and undo refuses to overwrite a later manual edit.
     """
+    def relative_brief(project_dir: Path) -> str:
+        try:
+            return (project_dir / "brief.md").relative_to(DATA_DIR).as_posix()
+        except ValueError:
+            return f"projects/{project_dir.name}/brief.md"
+
+    def resolve_code(message: str) -> str:
+        return "ambiguous" if "同时匹配多个项目" in message else "not_found"
+
+    def fail(
+        code: int,
+        error_code: str,
+        message: str,
+        *,
+        skipped: bool = False,
+        reason: str = "",
+        extra: dict | None = None,
+    ) -> int:
+        if json_mode:
+            fields = dict(extra or {})
+            emit_core(
+                core_error(
+                    "manual",
+                    error_code,
+                    message,
+                    skipped=skipped,
+                    reason=reason,
+                    warnings=[],
+                    changed=False,
+                    **fields,
+                )
+            )
+        else:
+            print(("[跳过] " if skipped else "[失败] ") + message)
+        return code
+
     aliases = {
         "show": "show",
         "list": "show",
@@ -4034,20 +6558,38 @@ def set_project_manual(
     }
     wanted_action = (action or "show").lower()
     if wanted_action not in aliases:
-        print("[失败] 手写备注操作只能是 show、set、append 或 clear。")
-        return EXIT_ERROR
+        return fail(
+            EXIT_ERROR,
+            "invalid_args",
+            "手写备注操作只能是 show、set、append 或 clear。",
+        )
     action = aliases[wanted_action]
 
     if action == "show":
         found = _resolve_single_project(project_name)
         if found[0] is None:
-            print(f"[失败] {found[2]}")
-            return EXIT_ERROR
+            return fail(EXIT_ERROR, resolve_code(found[2]), found[2])
         project_dir, _doc = found[0]
         resolved = found[1]
         current = read_manual(project_dir / "brief.md")
+        is_default = not current or current.strip() == DEFAULT_MANUAL.strip()
+        if json_mode:
+            emit_core(
+                core_ok(
+                    "manual",
+                    project=resolved,
+                    action="show",
+                    manual=redact(current) if redacted else current,
+                    is_default=is_default,
+                    redacted=bool(redacted),
+                    changed=False,
+                    path=relative_brief(project_dir),
+                    warnings=[],
+                )
+            )
+            return EXIT_OK
         print(f"「{resolved}」的手写备注（brief.md 的 MANUAL 区）：")
-        if not current or current.strip() == DEFAULT_MANUAL.strip():
+        if is_default:
             print("  （暂无手写内容，档案里显示默认提示）")
         else:
             print(current)
@@ -4056,28 +6598,38 @@ def set_project_manual(
 
     clean = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if action in ("set", "append") and not clean:
-        print("[失败] 手写内容不能为空；要清空请用 --clear。")
-        return EXIT_ERROR
+        return fail(
+            EXIT_ERROR,
+            "invalid_args",
+            "手写内容不能为空；要清空请用 --clear。",
+        )
     error = _manual_error(clean)
     if error:
-        print(f"[失败] {error}")
-        return EXIT_ERROR
+        error_code = "too_long" if "太长" in error else "invalid_marker"
+        return fail(EXIT_ERROR, error_code, error)
 
     lock = acquire_capture_lock()
     if lock is None:
-        print("[跳过] 另一个捕获正在进行，请稍后重试。")
-        return EXIT_SKIP
+        return fail(
+            EXIT_SKIP,
+            "busy",
+            "另一个捕获正在进行，请稍后重试。",
+            skipped=True,
+            reason="lock_busy",
+            extra={"project": project_name, "action": action},
+        )
 
     resolved = project_name
+    resolved_dir: Path | None = None
     created_at = ""
     previous_manual = ""
     new_manual = ""
     try:
         found = _resolve_single_project(project_name)
         if found[0] is None:
-            print(f"[失败] {found[2]}")
-            return EXIT_ERROR
+            return fail(EXIT_ERROR, resolve_code(found[2]), found[2])
         project_dir, doc = found[0]
+        resolved_dir = project_dir
         resolved = found[1]
         created_at = str(doc.get("created_at") or "")
         brief_path = project_dir / "brief.md"
@@ -4097,16 +6649,39 @@ def set_project_manual(
             target = ""
         error = _manual_error(target)
         if error:
-            print(f"[失败] {error}")
-            return EXIT_ERROR
+            error_code = "too_long" if "太长" in error else "invalid_marker"
+            return fail(EXIT_ERROR, error_code, error)
         if target.strip() == previous_manual.strip():
-            print(f"[跳过] 「{resolved}」的手写备注没有变化。")
-            return EXIT_SKIP
+            return fail(
+                EXIT_SKIP,
+                "unchanged",
+                f"「{resolved}」的手写备注没有变化。",
+                skipped=True,
+                reason="unchanged",
+                extra={
+                    "project": resolved,
+                    "action": action,
+                    "path": relative_brief(project_dir),
+                },
+            )
 
         write_manual(brief_path, target)
-        rebuild_project(project_dir)
+        rebuild_project(project_dir, quiet=json_mode)
         new_manual = read_manual(brief_path)
     except Exception as exc:
+        if json_mode:
+            emit_core(
+                core_error(
+                    "manual",
+                    "io_error",
+                    f"修改手写备注失败：{exc}",
+                    warnings=[],
+                    changed=False,
+                    project=resolved,
+                    action=action,
+                )
+            )
+            return EXIT_ERROR
         print(f"[失败] 修改手写备注失败：{exc}")
         return EXIT_ERROR
     finally:
@@ -4124,6 +6699,28 @@ def set_project_manual(
                 "new_manual": new_manual,
             },
         )
+    if json_mode:
+        emit_core(
+            core_ok(
+                "manual",
+                project=resolved,
+                action=action,
+                manual=redact(new_manual) if redacted else new_manual,
+                is_default=(
+                    not new_manual
+                    or new_manual.strip() == DEFAULT_MANUAL.strip()
+                ),
+                redacted=bool(redacted),
+                changed=True,
+                path=(
+                    relative_brief(resolved_dir)
+                    if resolved_dir is not None
+                    else ""
+                ),
+                warnings=[],
+            )
+        )
+        return EXIT_OK
     if not quiet:
         print(f"[完成] {summary}。")
         print("  内容写在 brief.md 的 MANUAL 区，重新生成档案时保留。")
@@ -4676,6 +7273,7 @@ def forget_project(
             },
         )
         reindex_projects()
+        purge_search_project(name)
     except Exception as exc:
         print(f"[失败] 删除项目失败：{exc}")
         return EXIT_ERROR
@@ -4838,6 +7436,7 @@ def rename_project(
             rebuild_project(new_dir)
         except Exception as exc:
             rebuild_warning = str(exc)
+        purge_search_project(old_display)
     finally:
         release_capture_lock(lock)
 
@@ -4963,6 +7562,7 @@ def set_project_archived(
             except Exception as exc:
                 if not quiet:
                     print(f"[提醒] 已归档，但刷新索引失败：{exc}")
+            purge_search_project(resolved)
         else:
             captured = (
                 doc.get("archived_links")
@@ -5659,8 +8259,676 @@ def migrate_all(dry_run: bool) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- Core API commands
+
+CORE_HANDOFF_LIMIT = 8000
+
+
+def _read_optional_text(path: Path) -> tuple[str, str]:
+    try:
+        if not path.is_file():
+            return "", ""
+        return path.read_text(encoding="utf-8", errors="replace"), ""
+    except OSError as exc:
+        return "", f"读取 {path.name} 失败：{exc}"
+
+
+def _core_verification_projection(raw) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    status = str(raw.get("status") or "")
+    default_label = (
+        "已验证"
+        if status == "verified"
+        else "待核对"
+        if status == "stale"
+        else "无法验证"
+    )
+    projected = {
+        "status": status,
+        "label": str(raw.get("label") or default_label),
+        "checked_at": str(raw.get("checked_at") or ""),
+        "summary": str(raw.get("summary") or ""),
+        "reasons": [
+            str(item) for item in (raw.get("reasons") or []) if item is not None
+        ][:20],
+    }
+    for key in ("git_dirty", "head_changed"):
+        if isinstance(raw.get(key), bool):
+            projected[key] = raw[key]
+    return projected
+
+
+def _core_state_projection(
+    state: dict,
+    *,
+    workspace_roots: list[str] | None = None,
+    sanitize_paths: bool = True,
+) -> dict:
+    """Project state for Core JSON; absolute paths are relativized by default."""
+    result: dict = {}
+    for key in (
+        "project",
+        "updated_at",
+        "aliases",
+        "goal",
+        "current_work",
+        "next_step",
+        "pending_text",
+        "concepts",
+        "errors",
+        "problems",
+    ):
+        if key in state:
+            result[key] = state.get(key)
+    result["pending_stale"] = bool(state.get("pending_stale"))
+    raw_todos = state.get("todos")
+    result["todos"] = (
+        [str(item) for item in raw_todos if str(item).strip()]
+        if isinstance(raw_todos, list)
+        else []
+    )
+
+    def pick_list(key: str, fields: tuple[str, ...]) -> list[dict]:
+        output: list[dict] = []
+        raw = state.get(key)
+        if not isinstance(raw, list):
+            return output
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            output.append(
+                {field: item.get(field) for field in fields if field in item}
+            )
+        return output
+
+    result["todo_items"] = pick_list(
+        "todo_items", ("content", "status", "source", "session", "at")
+    )
+    result["decisions"] = pick_list(
+        "decisions", ("at", "session", "question", "answer", "source", "status")
+    )
+    result["decision_candidates"] = pick_list(
+        "decision_candidates", ("text", "kind", "at", "session", "status")
+    )
+    result["files"] = pick_list("files", ("path", "edits", "sessions", "source"))
+    if sanitize_paths:
+        roots = list(workspace_roots or [])
+        for item in result["files"]:
+            if "path" in item:
+                item["path"] = sanitize_export_path(str(item.get("path") or ""), roots)
+        for key, value in list(result.items()):
+            if key == "files":
+                continue
+            result[key] = _sanitize_export_value(value, roots)
+    result["sessions"] = pick_list(
+        "sessions",
+        (
+            "session_id",
+            "title",
+            "status",
+            "first_at",
+            "last_at",
+            "human_turns",
+            "has_compact",
+            "missing_transcript",
+        ),
+    )
+    verification = _core_verification_projection(state.get("verification"))
+    if verification is not None:
+        result["verification"] = (
+            _sanitize_export_value(verification, list(workspace_roots or []))
+            if sanitize_paths
+            else verification
+        )
+    if sanitize_paths:
+        roots = list(workspace_roots or [])
+        result["sessions"] = _sanitize_export_value(result["sessions"], roots)
+        result["todos"] = _sanitize_export_value(result["todos"], roots)
+        for key in ("todo_items", "decisions", "decision_candidates"):
+            result[key] = _sanitize_export_value(result[key], roots)
+    return result
+
+
+def _core_meta(project_dir: Path, doc: dict) -> dict:
+    aliases: list[str] = []
+    for alias in list(doc.get("aliases") or []) + project_group_names(doc):
+        cleaned = clean_alias(alias)
+        if cleaned and cleaned not in aliases:
+            aliases.append(cleaned)
+    return {
+        "name": str(doc.get("name") or project_dir.name),
+        "aliases": sorted(aliases),
+        "private": bool(doc.get("private")),
+        "archived": bool(doc.get("archived")),
+        "created_at": str(doc.get("created_at") or ""),
+        "updated_at": str(doc.get("updated_at") or ""),
+        "last_capture_at": str(doc.get("last_capture_at") or ""),
+        "last_capture_event": str(doc.get("last_capture_event") or ""),
+        "sessions": len(doc.get("session_ids") or []),
+    }
+
+
+def _core_project_block(
+    entry: dict, *, sanitize_paths: bool = True
+) -> tuple[dict, str]:
+    project_dir = entry["dir"]
+    doc = entry["doc"]
+    state_path = project_dir / "state.json"
+    state = None
+    state_error = ""
+    status = "ready"
+    if state_path.is_file():
+        raw = load_json(state_path)
+        if isinstance(raw, dict):
+            roots = _project_workspace_roots(doc, raw)
+            state = _core_state_projection(
+                raw, workspace_roots=roots, sanitize_paths=sanitize_paths
+            )
+        else:
+            state_error = "state.json 解析失败"
+            status = "error"
+    else:
+        state_error = "缺少 state.json"
+        status = "project-missing"
+    block = {
+        "name": entry["name"],
+        "path": project_dir.relative_to(DATA_DIR).as_posix(),
+        "meta": _core_meta(project_dir, doc),
+        "state": state,
+        "state_error": state_error,
+        "files": {
+            "project": True,
+            "state": state_path.is_file(),
+            "brief": (project_dir / "brief.md").is_file(),
+            "handoff": (project_dir / "handoff.md").is_file(),
+        },
+    }
+    return block, status
+
+
+def _core_index_info() -> dict:
+    index_path = DATA_DIR / "index.json"
+    exists = index_path.is_file()
+    doc = load_json(index_path) if exists else None
+    broken: list[str] = []
+    projects_dir = DATA_DIR / "projects"
+    if projects_dir.is_dir():
+        for project_json in sorted(projects_dir.glob("*/project.json")):
+            if not isinstance(load_json(project_json), dict):
+                broken.append(project_json.parent.name)
+    rows = (
+        doc.get("projects")
+        if isinstance(doc, dict) and isinstance(doc.get("projects"), list)
+        else []
+    )
+    return {
+        "exists": exists,
+        "ok": bool(isinstance(doc, dict)),
+        "updated_at": str(doc.get("updated_at") or "") if isinstance(doc, dict) else "",
+        "projects": len(rows),
+        "broken_projects": broken,
+    }
+
+
+def _snapshot_find_project(entries: list[dict], query: str):
+    wanted = str(query or "").strip().lower()
+    if not wanted:
+        return None, "not_found"
+    exact = [
+        entry
+        for entry in entries
+        if any(str(name).strip().lower() == wanted for name in entry["match_names"])
+    ]
+    if len(exact) == 1:
+        return exact[0], ""
+    if len(exact) > 1:
+        return None, "ambiguous"
+    partial = [
+        entry
+        for entry in entries
+        if any(wanted in str(name).strip().lower() for name in entry["match_names"])
+    ]
+    if len(partial) == 1:
+        return partial[0], ""
+    return None, ("ambiguous" if len(partial) > 1 else "not_found")
+
+
+def snapshot_info(
+    session_id: str = "",
+    cwd: str = "",
+    project_query: str = "",
+    include_hidden: bool = False,
+    *,
+    sanitize_paths: bool = True,
+) -> tuple[dict, int]:
+    """Read-only snapshot of projects, index, links, match and one project."""
+    session_id = str(session_id or "").strip()
+    entries = collect_panel_projects(session_id, include_hidden=include_hidden)
+    warnings: list[str] = []
+    if session_id or cwd:
+        resolved = resolve_project_info(session_id, cwd, "", "panel")
+    else:
+        resolved = {
+            "match": _empty_match(),
+            "removed_in": [],
+            "links_error": "",
+            "warnings": [],
+        }
+    warnings.extend(resolved.get("warnings") or [])
+    index_info = _core_index_info()
+    if not index_info["exists"]:
+        warnings.append("index.json 不存在（只读快照不重建）")
+
+    selected = None
+    if project_query:
+        selected, problem = _snapshot_find_project(entries, project_query)
+        if selected is None:
+            if problem == "ambiguous":
+                message = f"「{project_query}」同时匹配多个项目；请写完整名称。"
+            else:
+                message = f"找不到项目「{project_query}」。"
+            return core_error("snapshot", problem, message, warnings=warnings), EXIT_ERROR
+    elif resolved["match"].get("project"):
+        wanted_name = resolved["match"]["project"]
+        for entry in entries:
+            if entry["name"] == wanted_name:
+                selected = entry
+                break
+
+    project_block = None
+    if selected is not None:
+        project_block, status = _core_project_block(
+            selected, sanitize_paths=sanitize_paths
+        )
+    elif resolved["match"].get("kind") == "link" and resolved["match"].get("missing_name"):
+        status = "linked-missing"
+    elif not entries:
+        status = "empty"
+    else:
+        status = "no-match"
+
+    projects: list[dict] = []
+    for entry in sorted(
+        entries, key=lambda item: str(item.get("last_active") or ""), reverse=True
+    ):
+        row = project_index_entry(entry["dir"], entry["doc"])
+        row["private"] = bool(entry["private"])
+        row["archived"] = bool(entry["archived"])
+        row["last_capture_at"] = str(entry["doc"].get("last_capture_at") or "")
+        projects.append(row)
+
+    payload = core_ok(
+        "snapshot",
+        status=status,
+        index=index_info,
+        projects=projects,
+        links={
+            "ok": not resolved.get("links_error"),
+            "error": resolved.get("links_error") or "",
+        },
+        match=resolved["match"],
+        removed_in=resolved.get("removed_in") or [],
+        project=project_block,
+        warnings=warnings,
+    )
+    return payload, EXIT_OK
+
+
+def status_info() -> dict:
+    """Read-only health/count summary for the Core API."""
+    docs: list[tuple[Path, dict]] = []
+    broken: list[str] = []
+    session_ids: set[str] = set()
+    projects_dir = DATA_DIR / "projects"
+    if projects_dir.is_dir():
+        for project_json in sorted(projects_dir.glob("*/project.json")):
+            doc = load_json(project_json)
+            if not isinstance(doc, dict):
+                broken.append(project_json.parent.name)
+                continue
+            docs.append((project_json.parent, doc))
+            for sid in doc.get("session_ids") or []:
+                if str(sid):
+                    session_ids.add(str(sid))
+    index_info = _core_index_info()
+    links_exists = (DATA_DIR / "links.json").is_file()
+    _links, links_error = load_links_doc()
+    lock_path = DATA_DIR / CAPTURE_LOCK_NAME
+    lock_info = {"present": lock_path.is_file(), "owner": None}
+    if lock_info["present"]:
+        owner = load_json(lock_path, {})
+        if isinstance(owner, dict):
+            lock_info["owner"] = {
+                "pid": owner.get("pid"),
+                "created_at": str(owner.get("created_at") or ""),
+            }
+    return core_ok(
+        "status",
+        data_version=VERSION,
+        search_schema_version=SEARCH_SCHEMA_VERSION,
+        counts={
+            "projects": len(docs),
+            "visible": sum(1 for _, doc in docs if not project_is_hidden(doc)),
+            "private": sum(1 for _, doc in docs if bool(doc.get("private"))),
+            "archived": sum(1 for _, doc in docs if bool(doc.get("archived"))),
+            "sessions": len(session_ids),
+        },
+        index=index_info,
+        links={"exists": links_exists, "ok": not links_error, "error": links_error},
+        search={
+            "exists": search_db_path().is_file(),
+            "schema_version": SEARCH_SCHEMA_VERSION,
+        },
+        lock=lock_info,
+        warnings=[],
+    )
+
+
+def _verification_injection_line(record: dict) -> str:
+    label = str(record.get("label") or "无法验证").strip()
+    summary = str(record.get("summary") or "").strip()
+    line = f"{label}：{summary}" if summary and summary != label else label
+    checked = str(record.get("checked_at") or "")
+    if checked:
+        line += f" · {_fmt_short_time(checked)}"
+    return line
+
+
+def _render_state_injection(state: dict) -> str:
+    parts: list[str] = []
+    verification = state.get("verification")
+    if isinstance(verification, dict):
+        parts.append(f"## 现场核对\n{_verification_injection_line(verification)}")
+    goal = str(state.get("goal") or "")
+    if goal:
+        parts.append(f"## 项目目标\n{goal}")
+    current = str(state.get("current_work") or "")
+    if current:
+        parts.append(f"## 当前进展\n{current}")
+    next_step = str(state.get("next_step") or "")
+    if next_step:
+        parts.append(f"## 可选下一步\n{next_step}")
+    raw_todos = state.get("todos")
+    todos = (
+        [str(item) for item in raw_todos if str(item).strip()]
+        if isinstance(raw_todos, list)
+        else []
+    )
+    if todos:
+        header = (
+            "## 待办（可能已过期，先核对）"
+            if state.get("pending_stale") is True
+            else "## 待办"
+        )
+        parts.append(header + "\n" + "\n".join(f"- {item}" for item in todos))
+    decision_lines: list[str] = []
+    raw_decisions = state.get("decisions")
+    if isinstance(raw_decisions, list):
+        for item in raw_decisions:
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question") or "")
+            answer = str(item.get("answer") or "")
+            decision_lines.append(f"- {question} → {answer}")
+    if decision_lines:
+        parts.append("## 关键决策\n" + "\n".join(decision_lines))
+    body = redact("\n\n".join(part for part in parts if part.strip()))
+    return body.strip()
+
+
+def render_handoff_info(
+    project_name: str,
+    limit: int = CORE_HANDOFF_LIMIT,
+    source: str = "auto",
+    *,
+    sanitize_paths: bool = True,
+) -> tuple[dict, int]:
+    """Read-only injection body (handoff -> brief -> state fallback)."""
+    found = _resolve_single_project(project_name)
+    if found[0] is None:
+        code = "ambiguous" if "同时匹配多个项目" in found[2] else "not_found"
+        return core_error("render-handoff", code, found[2]), EXIT_ERROR
+    project_dir, project_doc = found[0]
+    name = found[1]
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return core_error("render-handoff", "invalid_args", "limit 必须是整数。"), EXIT_ERROR
+    if limit < 1:
+        return core_error("render-handoff", "invalid_args", "limit 必须大于 0。"), EXIT_ERROR
+    limit = min(limit, CORE_HANDOFF_LIMIT)
+
+    warnings: list[str] = []
+    handoff_path = project_dir / "handoff.md"
+    brief_path = project_dir / "brief.md"
+    state_path = project_dir / "state.json"
+    state_raw = load_json(state_path) if state_path.is_file() else None
+    if state_path.is_file() and not isinstance(state_raw, dict):
+        warnings.append("state.json 解析失败")
+
+    content = ""
+    used = "none"
+    if source in ("auto", "handoff"):
+        raw, err = _read_optional_text(handoff_path)
+        if err:
+            warnings.append(err)
+        text = raw.strip()
+        if text:
+            content = redact(text)
+            used = "handoff"
+    if not content and source in ("auto", "brief"):
+        raw, err = _read_optional_text(brief_path)
+        if err:
+            warnings.append(err)
+        text = raw.strip()
+        if text:
+            content = redact(text)
+            used = "brief"
+    if not content and source in ("auto", "state") and isinstance(state_raw, dict):
+        body = _render_state_injection(state_raw)
+        if body:
+            content = body
+            used = "state"
+
+    if sanitize_paths and content:
+        roots = _project_workspace_roots(
+            project_doc, state_raw if isinstance(state_raw, dict) else None
+        )
+        content = sanitize_export_text(content, roots)
+    truncated = False
+    if content and len(content) > limit:
+        content = content[:limit].rstrip() + "…"
+        truncated = True
+    verification = (
+        _core_verification_projection(state_raw.get("verification"))
+        if isinstance(state_raw, dict)
+        else None
+    )
+    payload = core_ok(
+        "render-handoff",
+        project=name,
+        path=project_dir.relative_to(DATA_DIR).as_posix(),
+        source=used,
+        body=content,
+        chars=len(content),
+        truncated=truncated,
+        limit=limit,
+        files={
+            "handoff": handoff_path.is_file(),
+            "brief": brief_path.is_file(),
+            "state": state_path.is_file(),
+        },
+        verification=verification,
+        warnings=warnings,
+    )
+    return payload, EXIT_OK
+
+
+def resolve_cmd(args) -> int:
+    prompt = args.prompt or ""
+    if args.prompt_stdin:
+        if prompt:
+            payload = core_error(
+                "resolve", "invalid_args", "--prompt 和 --prompt-stdin 只能二选一。"
+            )
+            if args.json:
+                emit_core(payload)
+            else:
+                print(f"[失败] {payload['error']}")
+            return EXIT_ERROR
+        prompt = sys.stdin.read()
+    if not any([args.session, args.cwd, prompt]):
+        payload = core_error(
+            "resolve", "invalid_args", "至少需要 --session、--cwd 或 --prompt 之一。"
+        )
+        if args.json:
+            emit_core(payload)
+        else:
+            print(f"[失败] {payload['error']}")
+        return EXIT_ERROR
+    info = resolve_project_info(args.session, args.cwd, prompt, args.mode)
+    if args.json:
+        emit_core(core_ok("resolve", **info))
+        return EXIT_OK
+    match = info["match"]
+    if match.get("project"):
+        print(f"{match['project']}（{match['kind']}）")
+    elif match.get("missing_name"):
+        print(f"关联指向不存在的项目：{match['missing_name']}")
+    else:
+        print("未匹配到项目。")
+    return EXIT_OK
+
+
+def snapshot_cmd(args) -> int:
+    payload, code = snapshot_info(
+        args.session,
+        args.cwd,
+        args.project,
+        args.include_hidden,
+        sanitize_paths=not bool(getattr(args, "local_paths", False)),
+    )
+    if args.json:
+        emit_core(payload)
+        return code
+    if not payload.get("ok"):
+        print(f"[失败] {payload.get('error', '')}")
+        return code
+    print(f"状态：{payload.get('status')} ｜ 项目 {len(payload.get('projects') or [])} 个")
+    match = payload.get("match") or {}
+    if match.get("project"):
+        print(f"匹配：{match['project']}（{match['kind']}）")
+    project = payload.get("project")
+    if isinstance(project, dict):
+        state = project.get("state") or {}
+        print(f"{project.get('name')}：{state.get('goal') or '（暂无目标）'}")
+    return code
+
+
+def status_cmd(args) -> int:
+    payload = status_info()
+    if args.json:
+        emit_core(payload)
+        return EXIT_OK
+    counts = payload.get("counts") or {}
+    print(
+        f"项目 {counts.get('projects', 0)} 个（可见 {counts.get('visible', 0)}"
+        f" ｜ 私密 {counts.get('private', 0)} ｜ 归档 {counts.get('archived', 0)}）"
+        f" ｜ 会话 {counts.get('sessions', 0)} 个"
+    )
+    return EXIT_OK
+
+
+def render_handoff_cmd(args) -> int:
+    payload, code = render_handoff_info(
+        args.project,
+        args.limit,
+        args.source,
+        sanitize_paths=not bool(getattr(args, "local_paths", False)),
+    )
+    if args.json:
+        emit_core(payload)
+        return code
+    if not payload.get("ok"):
+        print(f"[失败] {payload.get('error', '')}")
+        return code
+    body = payload.get("body") or ""
+    if body:
+        print(body)
+    else:
+        print("（没有可注入的记忆内容）")
+    return code
+
+
+def manual_cmd(args) -> int:
+    action = (
+        "set"
+        if args.set is not None
+        else "append"
+        if args.append is not None
+        else "clear"
+        if args.clear
+        else "show"
+    )
+    text = (
+        args.set
+        if args.set is not None
+        else (args.append if args.append is not None else "")
+    )
+    if args.text_stdin:
+        if action == "show" or args.clear:
+            payload = core_error(
+                "manual", "invalid_args", "--text-stdin 只能配合 --set 或 --append 使用。"
+            )
+            if args.json:
+                emit_core(payload)
+            else:
+                print(f"[失败] {payload['error']}")
+            return EXIT_ERROR
+        if text:
+            payload = core_error(
+                "manual",
+                "invalid_args",
+                "使用 --text-stdin 时不要再传 --set/--append 的文本。",
+            )
+            if args.json:
+                emit_core(payload)
+            else:
+                print(f"[失败] {payload['error']}")
+            return EXIT_ERROR
+        text = sys.stdin.read()
+    return set_project_manual(
+        args.project,
+        action,
+        text or "",
+        json_mode=args.json,
+        redacted=args.redacted,
+    )
+
+
+class _CoreArgumentParser(argparse.ArgumentParser):
+    json_errors = False
+    json_command = ""
+
+    def error(self, message):
+        if self.json_errors:
+            emit_core(
+                core_error(
+                    self.json_command or "unknown", "invalid_args", str(message)
+                )
+            )
+            raise SystemExit(EXIT_ERROR)
+        super().error(message)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="记忆管家 · 记忆引擎")
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    _CoreArgumentParser.json_errors = "--json" in raw_argv
+    _CoreArgumentParser.json_command = next(
+        (item for item in raw_argv if not item.startswith("-")), ""
+    )
+    parser = _CoreArgumentParser(description="记忆管家 · 记忆引擎")
     sub = parser.add_subparsers(dest="command")
 
     p_backup = sub.add_parser("backup", help="备份旧版记忆数据到 backups/")
@@ -5685,6 +8953,7 @@ def main(argv: list[str] | None = None) -> int:
     p_capture.add_argument("--event", default="", help="触发事件，例如 turn.complete")
     p_capture.add_argument("--force", action="store_true", help="transcript 未变也重写")
     p_capture.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_capture.add_argument("--json", action="store_true", help="输出 Core JSON")
     p_capture.set_defaults(
         func=lambda a: capture_session(
             a.session,
@@ -5693,7 +8962,8 @@ def main(argv: list[str] | None = None) -> int:
             a.transcript,
             a.event,
             a.force,
-            a.quiet,
+            a.quiet or a.json,
+            a.json,
         )
     )
 
@@ -5707,9 +8977,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="只改归属和关联，不立即解析 transcript",
     )
+    p_move.add_argument(
+        "--auto",
+        action="store_true",
+        help="自动认领：仅当会话尚无归属时迁移，已有归属则跳过",
+    )
     p_move.set_defaults(
         func=lambda a: move_session(
-            a.session, a.project, a.cwd, a.quiet, a.no_capture
+            a.session, a.project, a.cwd, a.quiet, a.no_capture, auto=a.auto
         )
     )
 
@@ -5746,6 +9021,54 @@ def main(argv: list[str] | None = None) -> int:
     p_sessions.add_argument("--limit", type=int, default=20, help="最多显示几条")
     p_sessions.set_defaults(
         func=lambda a: list_sessions(a.project, a.current, a.limit)
+    )
+
+    p_search = sub.add_parser("search", help="全文搜索项目档案与会话")
+    p_search.add_argument("--query", required=True, help="关键词；多个词用空格分隔")
+    p_search.add_argument("--project", default="", help="只搜某个项目")
+    p_search.add_argument(
+        "--limit", type=int, default=SEARCH_DEFAULT_LIMIT, help="最多返回几条"
+    )
+    p_search.add_argument("--json", action="store_true", help="输出 JSON")
+    p_search.add_argument("--quiet", action="store_true", help="不打印提示")
+    p_search.add_argument("--no-sync", action="store_true", help="不同步索引")
+    p_search.add_argument("--rebuild", action="store_true", help="重建搜索索引")
+    p_search.add_argument(
+        "--readonly",
+        action="store_true",
+        help="严格只读：不创建/同步/重建索引，只查已有 memory.db",
+    )
+    p_search.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="保留命中文本里的本机绝对路径（默认对外脱敏为相对路径）",
+    )
+    p_search.set_defaults(func=lambda a: search_cmd(a))
+
+    p_verify = sub.add_parser("verify", help="核对项目现场：git 分支/HEAD/工作区与关键文件")
+    p_verify.add_argument("--project", required=True, help="项目名")
+    p_verify.add_argument("--cwd", default="", help="当前会话工作目录")
+    p_verify.add_argument("--session", default="", help="当前会话 id")
+    p_verify.add_argument("--workspace", default="", help="显式指定要核对的工作目录")
+    p_verify.add_argument(
+        "--timeout", type=float, default=VERIFY_GIT_TIMEOUT, help="单条 git 命令超时秒数"
+    )
+    p_verify.add_argument("--json", action="store_true", help="输出 JSON")
+    p_verify.add_argument("--quiet", action="store_true", help="不打印摘要")
+    p_verify.add_argument(
+        "--no-write", action="store_true", help="只核对，不写 state.json/handoff.md"
+    )
+    p_verify.set_defaults(
+        func=lambda a: verify_project(
+            a.project,
+            a.cwd,
+            a.session,
+            a.workspace,
+            a.quiet,
+            a.json,
+            a.no_write,
+            a.timeout,
+        )
     )
 
     p_init = sub.add_parser("init", help="新建一个空项目档案")
@@ -5823,24 +9146,65 @@ def main(argv: list[str] | None = None) -> int:
     p_manual.add_argument("--project", required=True, help="项目名")
     manual_group = p_manual.add_mutually_exclusive_group()
     manual_group.add_argument("--show", action="store_true", help="查看手写备注（默认）")
-    manual_group.add_argument("--set", help="替换全部手写备注")
-    manual_group.add_argument("--append", help="在现有手写备注后追加")
-    manual_group.add_argument("--clear", action="store_true", help="清空手写备注，恢复默认提示")
-    p_manual.set_defaults(
-        func=lambda a: set_project_manual(
-            a.project,
-            (
-                "set"
-                if a.set is not None
-                else "append"
-                if a.append is not None
-                else "clear"
-                if a.clear
-                else "show"
-            ),
-            a.set or a.append or "",
-        )
+    manual_group.add_argument(
+        "--set", nargs="?", const="", help="替换全部手写备注（配合 --text-stdin 时不带值）"
     )
+    manual_group.add_argument(
+        "--append", nargs="?", const="", help="在现有手写备注后追加（配合 --text-stdin 时不带值）"
+    )
+    manual_group.add_argument("--clear", action="store_true", help="清空手写备注，恢复默认提示")
+    p_manual.add_argument(
+        "--text-stdin", action="store_true", help="从 stdin 读取 --set/--append 的正文"
+    )
+    p_manual.add_argument("--redacted", action="store_true", help="show 时脱敏输出")
+    p_manual.add_argument("--json", action="store_true", help="输出 Core JSON")
+    p_manual.set_defaults(func=lambda a: manual_cmd(a))
+
+    p_resolve = sub.add_parser("resolve", help="只读解析会话/目录/提示词对应的项目（Core API）")
+    p_resolve.add_argument("--session", default="", help="会话 id")
+    p_resolve.add_argument("--cwd", default="", help="会话工作目录")
+    p_resolve.add_argument("--prompt", default="", help="用户提示词（面板模式匹配项目名）")
+    p_resolve.add_argument("--prompt-stdin", action="store_true", help="从 stdin 读取提示词")
+    p_resolve.add_argument(
+        "--mode", choices=("panel", "capture"), default="panel", help="匹配语义"
+    )
+    p_resolve.add_argument("--json", action="store_true", help="输出 Core JSON")
+    p_resolve.set_defaults(func=lambda a: resolve_cmd(a))
+
+    p_snapshot = sub.add_parser("snapshot", help="只读项目/索引/匹配快照（Core API）")
+    p_snapshot.add_argument("--session", default="", help="当前会话 id")
+    p_snapshot.add_argument("--cwd", default="", help="当前工作目录")
+    p_snapshot.add_argument("--project", default="", help="查看指定项目")
+    p_snapshot.add_argument(
+        "--include-hidden", action="store_true", help="包含私密/归档项目"
+    )
+    p_snapshot.add_argument("--json", action="store_true", help="输出 Core JSON")
+    p_snapshot.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="保留本机绝对路径（默认对外脱敏为相对路径）",
+    )
+    p_snapshot.set_defaults(func=lambda a: snapshot_cmd(a))
+
+    p_status = sub.add_parser("status", help="只读数据目录健康摘要（Core API）")
+    p_status.add_argument("--json", action="store_true", help="输出 Core JSON")
+    p_status.set_defaults(func=lambda a: status_cmd(a))
+
+    p_render = sub.add_parser("render-handoff", help="只读生成可注入的接续内容（Core API）")
+    p_render.add_argument("--project", required=True, help="项目名")
+    p_render.add_argument(
+        "--limit", type=int, default=CORE_HANDOFF_LIMIT, help="最大字符数（上限 8000）"
+    )
+    p_render.add_argument(
+        "--source", choices=("auto", "handoff", "brief", "state"), default="auto"
+    )
+    p_render.add_argument("--json", action="store_true", help="输出 Core JSON")
+    p_render.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="保留正文中的本机绝对路径（默认对外脱敏为相对路径）",
+    )
+    p_render.set_defaults(func=lambda a: render_handoff_cmd(a))
 
     p_merge = sub.add_parser("merge", help="把一个项目合并到另一个项目")
     p_merge.add_argument("--source", required=True, help="要并入的项目")

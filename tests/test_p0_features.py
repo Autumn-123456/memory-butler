@@ -1743,5 +1743,376 @@ class PruneP1Test(TempDataTest):
         self.assertIn("--prune", output.getvalue())
 
 
+class InjectionSafetyP1Test(TempDataTest):
+    def ready_project(self, name="安全项目"):
+        project = make_project(self.data, name, ["sid-safe-1"])
+        engine.rebuild_project(project)
+        return project
+
+    def test_handoff_includes_redacted_manual_and_skips_default(self):
+        project = self.ready_project()
+        handoff = (project / "handoff.md").read_text(encoding="utf-8")
+        self.assertNotIn("人工备注", handoff)
+        self.assertNotIn("重新生成档案时", handoff)
+
+        brief_path = project / "brief.md"
+        engine.write_manual(brief_path, "示例手写备注\napi_key=abcdefgh12345678")
+        engine.rebuild_project(project)
+
+        handoff = (project / "handoff.md").read_text(encoding="utf-8")
+        self.assertIn("人工备注（用户手写）", handoff)
+        self.assertIn("示例手写备注", handoff)
+        self.assertIn("[REDACTED]", handoff)
+        self.assertNotIn("abcdefgh12345678", handoff)
+        # The human archive itself keeps the text as written.
+        self.assertIn("api_key=abcdefgh12345678", brief_path.read_text(encoding="utf-8"))
+
+    def test_default_manual_placeholder_is_not_injected(self):
+        state = engine.build_state("测试", [], [])
+        card = engine.render_handoff("测试", [], [], state, manual=engine.DEFAULT_MANUAL)
+        self.assertNotIn("人工备注", card)
+
+    def test_handoff_with_manual_stays_bounded(self):
+        project = self.ready_project()
+        engine.write_manual(project / "brief.md", "约束" * 500)
+        long_state = {
+            "goal": "目标" * 600,
+            "current_work": "进展" * 900,
+            "next_step": "下一步" * 500,
+            "todos": ["待办" * 40] * 15,
+            "decisions": [
+                {"at": "2026-01-01T00:00:00+08:00", "question": "问" * 100, "answer": "答" * 100}
+            ]
+            * 12,
+            "files": [{"path": f"src/file{i}.py", "edits": 5, "sessions": 1} for i in range(30)],
+            "errors": "坑" * 500,
+            "concepts": "概念" * 500,
+            "sessions": [],
+        }
+        card = engine.render_handoff("测试", [], [], long_state, manual="约束" * 500)
+        self.assertIn("人工备注", card)
+        self.assertLessEqual(len(card), engine.MAX_HANDOFF_CHARS + 100)
+
+    def test_read_manual_for_rebuild_handles_missing_and_damaged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "brief.md"
+            self.assertEqual(engine.read_manual_for_rebuild(path), ("", ""))
+            path.write_text("# 项目\n", encoding="utf-8")
+            manual, problem = engine.read_manual_for_rebuild(path)
+            self.assertEqual(manual, "")
+            self.assertIn("缺少 MANUAL 标记", problem)
+            path.write_text(
+                "<!-- MANUAL:BEGIN -->\n手写\n<!-- MANUAL:END -->\n", encoding="utf-8"
+            )
+            self.assertEqual(engine.read_manual_for_rebuild(path), ("手写", ""))
+
+    def test_rebuild_keeps_brief_when_markers_missing(self):
+        project = self.ready_project()
+        brief_path = project / "brief.md"
+        original = "# 手写档案\n\n没有标记的内容，不能被覆盖。\n"
+        brief_path.write_text(original, encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            engine.rebuild_project(project)
+        self.assertEqual(brief_path.read_text(encoding="utf-8"), original)
+        self.assertIn("缺少 MANUAL 标记", output.getvalue())
+        self.assertNotIn(
+            "没有标记的内容", (project / "handoff.md").read_text(encoding="utf-8")
+        )
+
+    def test_rebuild_keeps_brief_when_read_fails(self):
+        from unittest import mock
+
+        project = self.ready_project()
+        brief_path = project / "brief.md"
+        engine.write_manual(brief_path, "手写不能丢")
+        engine.rebuild_project(project)
+        before = brief_path.read_text(encoding="utf-8")
+        original_read_text = Path.read_text
+
+        def fail_brief(self_path, *args, **kwargs):
+            if self_path == brief_path:
+                raise PermissionError("denied for test")
+            return original_read_text(self_path, *args, **kwargs)
+
+        output = io.StringIO()
+        with mock.patch.object(Path, "read_text", fail_brief):
+            with contextlib.redirect_stdout(output):
+                engine.rebuild_project(project)
+        self.assertEqual(brief_path.read_text(encoding="utf-8"), before)
+        self.assertIn("保留原文件不重写", output.getvalue())
+
+    def test_capture_keeps_brief_when_markers_missing(self):
+        sid = "cap-safe-0000-0000-0000-000000000000"
+        project = make_project(self.data, "捕获项目", session_ids=[sid])
+        transcript = Path(self.tmp.name) / f"{sid}.jsonl"
+        transcript.write_text(
+            "\n".join(
+                [
+                    entry(type="custom-title", customTitle="捕获会话"),
+                    entry(
+                        type="user",
+                        origin={"kind": "human"},
+                        timestamp="2026-01-02T10:00:00+08:00",
+                        cwd=r"D:\work\demo",
+                        message={"content": "把捕获项目跑起来"},
+                    ),
+                    entry(
+                        type="assistant",
+                        timestamp="2026-01-02T10:01:00+08:00",
+                        message={"content": "已经跑起来了。"},
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        brief_path = project / "brief.md"
+        original = "# 手写档案\n\n不能被覆盖\n"
+        brief_path.write_text(original, encoding="utf-8")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = engine.capture_session(
+                sid, project_name="捕获项目", transcript_path=str(transcript)
+            )
+        self.assertEqual(code, engine.EXIT_OK)
+        self.assertEqual(brief_path.read_text(encoding="utf-8"), original)
+        self.assertIn("缺少 MANUAL 标记", output.getvalue())
+
+
+class ExtractionP1Test(unittest.TestCase):
+    def test_problems_and_compact_files_fill_state_and_render(self):
+        session = {
+            "session_id": "s-extract-1",
+            "first_at": "2026-01-02T10:00:00+08:00",
+            "last_at": "2026-01-02T11:00:00+08:00",
+            "human_turns": [],
+            "asks": [],
+            "todos": [],
+            "files": {},
+            "compact": {
+                "sections": {
+                    "1": {"text": "把记忆提取做稳。"},
+                    "3": {
+                        "text": (
+                            "- scripts/memory_engine.py\n"
+                            "- 改了 D:\\work\\app\\main.py 里的函数\n"
+                            "- https://example.com/a.py"
+                        )
+                    },
+                    "5": {"text": "排查了 Windows 路径大小写问题，统一成小写盘符。"},
+                    "8": {"text": "正在收尾。"},
+                }
+            },
+        }
+        state = engine.build_state("提取项目", [], [session])
+        self.assertIn("Windows 路径大小写", state["problems"])
+        self.assertEqual(
+            [item["path"] for item in state["files"]],
+            ["scripts\\memory_engine.py", "d:\\work\\app\\main.py"],
+        )
+        self.assertEqual(state["files"][0]["edits"], 0)
+
+        brief = engine.render_brief(
+            "提取项目", [], [session], state, engine.DEFAULT_MANUAL
+        )
+        self.assertIn("## 问题与解决", brief)
+        self.assertIn("摘要提及", brief)
+
+        card = engine.render_handoff("提取项目", [], [session], state)
+        self.assertIn("## 问题与解决", card)
+        self.assertIn("摘要提及", card)
+
+    def test_decision_candidates_stay_apart_from_confirmed_decisions(self):
+        session = {
+            "session_id": "s-cand",
+            "first_at": "2026-01-02T10:00:00+08:00",
+            "last_at": "2026-01-02T11:00:00+08:00",
+            "human_turns": [
+                {
+                    "at": "2026-01-02T10:05:00+08:00",
+                    "text": "我们最终决定使用 SQLite，而不是 PostgreSQL，因为项目规模较小。",
+                },
+                {"at": "2026-01-02T10:06:00+08:00", "text": "今天天气不错，继续看看页面。"},
+                {
+                    "at": "2026-01-02T10:07:00+08:00",
+                    "text": "记住：不要把所有 MCP 都部署成独立服务。",
+                },
+            ],
+            "asks": [
+                {
+                    "at": "2026-01-02T10:10:00+08:00",
+                    "questions": ["先做哪块？"],
+                    "answer_raw": "先做提取",
+                }
+            ],
+            "todos": [],
+            "files": {},
+            "compact": None,
+        }
+        state = engine.build_state("候选项目", [], [session])
+        decisions = state["decisions"]
+        self.assertEqual(decisions[0]["source"], "ask")
+        self.assertEqual(decisions[0]["status"], "confirmed")
+
+        candidates = state["decision_candidates"]
+        texts = [item["text"] for item in candidates]
+        self.assertTrue(any("SQLite" in text for text in texts))
+        self.assertTrue(any("MCP" in text for text in texts))
+        self.assertFalse(any("天气不错" in text for text in texts))
+        kinds = {item["text"]: item["kind"] for item in candidates}
+        self.assertEqual(
+            kinds[next(text for text in texts if "SQLite" in text)], "decision"
+        )
+        self.assertEqual(
+            kinds[next(text for text in texts if "MCP" in text)], "constraint"
+        )
+        for item in candidates:
+            self.assertEqual(item["status"], "candidate")
+            self.assertEqual(item["source"], "user_message")
+            self.assertEqual(item["session"], "s-cand")
+        self.assertFalse(
+            any("SQLite" in d["question"] + d["answer"] for d in decisions)
+        )
+
+        brief = engine.render_brief(
+            "候选项目", [], [session], state, engine.DEFAULT_MANUAL
+        )
+        self.assertIn("待确认的决定与约束", brief)
+        self.assertIn("SQLite", brief)
+        card = engine.render_handoff("候选项目", [], [session], state)
+        self.assertIn("待确认的决定与约束", card)
+
+    def test_candidates_also_read_compact_section_six(self):
+        session = {
+            "session_id": "s-compact-6",
+            "first_at": "2026-01-02T10:00:00+08:00",
+            "last_at": "2026-01-02T11:00:00+08:00",
+            "human_turns": [],
+            "asks": [],
+            "todos": [],
+            "files": {},
+            "compact": {
+                "sections": {
+                    "6": {"text": "用 Python 标准库，不要引入依赖。\n其它闲聊"},
+                    "1": {"text": "目标"},
+                }
+            },
+        }
+        state = engine.build_state("摘要候选项目", [], [session])
+        self.assertTrue(
+            any("不要引入依赖" in item["text"] for item in state["decision_candidates"])
+        )
+        self.assertEqual(state["decision_candidates"][0]["at"], session["last_at"])
+
+    def test_todo_items_carry_source_and_status(self):
+        session = {
+            "session_id": "s-todo",
+            "first_at": "2026-01-02T10:00:00+08:00",
+            "last_at": "2026-01-02T11:00:00+08:00",
+            "human_turns": [],
+            "asks": [],
+            "todos": [
+                {"content": "写测试", "status": "in_progress"},
+                {"content": "已完成", "status": "completed"},
+            ],
+            "files": {},
+            "compact": None,
+        }
+        state = engine.build_state("待办项目", [], [session])
+        self.assertEqual(state["todos"], ["写测试"])
+        self.assertEqual(state["todo_items"][0]["content"], "写测试")
+        self.assertEqual(state["todo_items"][0]["status"], "in_progress")
+        self.assertEqual(state["todo_items"][0]["source"], "todo")
+        self.assertEqual(state["todo_items"][0]["session"], "s-todo")
+        self.assertTrue(state["todo_items"][0]["at"])
+
+    def test_state_without_new_sections_stays_compatible(self):
+        session = {
+            "session_id": "s-old",
+            "first_at": "2026-01-02T10:00:00+08:00",
+            "last_at": "2026-01-02T11:00:00+08:00",
+            "human_turns": [],
+            "asks": [],
+            "todos": [],
+            "files": {},
+            "compact": None,
+        }
+        state = engine.build_state("旧项目", [], [session])
+        self.assertEqual(state["problems"], "")
+        self.assertEqual(state["decision_candidates"], [])
+        self.assertEqual(state["todo_items"], [])
+        brief = engine.render_brief(
+            "旧项目", [], [session], state, engine.DEFAULT_MANUAL
+        )
+        self.assertNotIn("待确认的决定与约束", brief)
+
+
+class AutoClaimGuardTest(TempDataTest):
+    def test_auto_claim_refuses_session_owned_by_another_project(self):
+        sid = "sid-owned-0000-0000-0000-000000000000"
+        owner = make_project(self.data, "私密项目", [sid], private=True)
+        target = make_project(self.data, "公开项目", [])
+
+        code = engine.move_session(
+            sid, "公开项目", quiet=True, no_capture=True, auto=True
+        )
+        self.assertEqual(code, engine.EXIT_SKIP)
+        self.assertIn(
+            sid,
+            json.loads((owner / "project.json").read_text(encoding="utf-8"))[
+                "session_ids"
+            ],
+        )
+        self.assertTrue((owner / "sessions" / f"{sid}.json").exists())
+        self.assertFalse((target / "sessions" / f"{sid}.json").exists())
+        self.assertFalse((self.data / "links.json").exists())
+
+        # An explicit move (no --auto) still works.
+        code = engine.move_session(sid, "公开项目", quiet=True, no_capture=True)
+        self.assertEqual(code, engine.EXIT_OK)
+        links = json.loads((self.data / "links.json").read_text(encoding="utf-8"))
+        self.assertEqual(links["links"][sid]["project"], "公开项目")
+
+    def test_auto_claim_refuses_linked_session(self):
+        sid = "sid-linked-0000-0000-0000-000000000000"
+        make_project(self.data, "旧项目", [])
+        make_project(self.data, "新项目", [])
+        write_json(
+            self.data / "links.json",
+            {"version": 1, "links": {sid: {"project": "旧项目", "at": "", "cwd": ""}}},
+        )
+        code = engine.move_session(
+            sid, "新项目", quiet=True, no_capture=True, auto=True
+        )
+        self.assertEqual(code, engine.EXIT_SKIP)
+        links = json.loads((self.data / "links.json").read_text(encoding="utf-8"))
+        self.assertEqual(links["links"][sid]["project"], "旧项目")
+
+    def test_auto_claim_refuses_removed_marker(self):
+        sid = "sid-removed-0000-0000-0000-000000000000"
+        project = make_project(self.data, "目标项目", [])
+        removed = project / "removed" / f"{sid}.json"
+        removed.parent.mkdir(parents=True, exist_ok=True)
+        removed.write_text("{}", encoding="utf-8")
+
+        code = engine.move_session(
+            sid, "目标项目", quiet=True, no_capture=True, auto=True
+        )
+        self.assertEqual(code, engine.EXIT_SKIP)
+        self.assertTrue(removed.exists())
+        self.assertFalse((self.data / "links.json").exists())
+
+    def test_auto_claim_adopts_unowned_session(self):
+        sid = "sid-free-0000-0000-0000-000000000000"
+        make_project(self.data, "新项目", [])
+        code = engine.move_session(
+            sid, "新项目", quiet=True, no_capture=True, auto=True
+        )
+        self.assertEqual(code, engine.EXIT_OK)
+        links = json.loads((self.data / "links.json").read_text(encoding="utf-8"))
+        self.assertEqual(links["links"][sid]["project"], "新项目")
+
+
 if __name__ == "__main__":
     unittest.main()

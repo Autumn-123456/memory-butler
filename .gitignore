@@ -8,6 +8,9 @@ data/
 /links.json
 /operations.ndjson
 /undo-stack.json
+memory.db
+memory.db-*
+.capture.lock
 *.ndjson
 
 # Python

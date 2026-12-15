@@ -21,6 +21,19 @@ export type SnapshotDecision = {
   at: string
   question: string
   answer: string
+  /** "ask" for AskUserQuestion decisions; absent in older state.json files. */
+  source?: string
+  /** "confirmed" for answers the user picked. */
+  status?: string
+  session?: string
+}
+
+export type SnapshotDecisionCandidate = {
+  text: string
+  kind: string
+  at: string
+  session: string
+  status: string
 }
 
 export type SnapshotSession = {
@@ -37,10 +50,25 @@ export type SnapshotFile = {
   sessions: number
 }
 
+export type SnapshotVerification = {
+  status: string
+  label: string
+  checkedAt: string
+  summary: string
+  reasons: string[]
+  /** Optional structured signals from newer engines. */
+  gitDirty?: boolean
+  headChanged?: boolean
+}
+
 export type SnapshotProjectState = {
   goal: string
   currentWork: string
   nextStep: string
+  problems: string
+  decisionCandidates: SnapshotDecisionCandidate[]
+  pendingStale: boolean
+  verification: SnapshotVerification | null
   todos: string[]
   decisions: SnapshotDecision[]
   files: SnapshotFile[]

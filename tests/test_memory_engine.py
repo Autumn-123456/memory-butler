@@ -139,9 +139,9 @@ class ParseTranscriptTest(unittest.TestCase):
         self.assertEqual(state["todos"], ["Wire the data layer."])
         self.assertEqual(state["decisions"][0]["answer"], "先接数据")
         brief = engine.render_brief(
-            "测试项目", [], sessions, state, "用户手写的偏好：别动 D 盘素材。"
+            "测试项目", [], sessions, state, "用户手写的偏好：示例手写备注。"
         )
-        self.assertIn("用户手写的偏好：别动 D 盘素材。", brief)
+        self.assertIn("用户手写的偏好：示例手写备注。", brief)
         self.assertIn("## 项目目标", brief)
         self.assertIn("## 关键决策", brief)
         self.assertIn("先接数据", brief)
@@ -298,10 +298,10 @@ class ManualTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "brief.md"
             path.write_text(
-                "# 项目\n\n<!-- MANUAL:BEGIN -->\n用户手写：别动 D 盘素材。\n<!-- MANUAL:END -->\n",
+                "# 项目\n\n<!-- MANUAL:BEGIN -->\n用户手写：示例手写备注。\n<!-- MANUAL:END -->\n",
                 encoding="utf-8",
             )
-            self.assertEqual(engine.read_manual(path), "用户手写：别动 D 盘素材。")
+            self.assertEqual(engine.read_manual(path), "用户手写：示例手写备注。")
 
     def test_missing_manual_returns_empty(self):
         import tempfile
