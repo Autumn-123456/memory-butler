@@ -1192,5 +1192,110 @@ class CoreExportSanitizeTest(CoreApiBase):
         self.assertNotIn("<外部>", raw_text)
 
 
+class PrivacyConfigTest(CoreApiBase):
+    def write_privacy(self, privacy: dict) -> None:
+        write_json(self.data / "config.json", {"version": engine.VERSION, "privacy": privacy})
+        engine._REDACT_RULES_CACHE["key"] = None
+        engine._REDACT_RULES_CACHE["rules"] = None
+
+    def test_levels_literals_and_patterns(self):
+        self.assertIn("alice@example.com", engine.redact("联系 alice@example.com"))
+        token = "sk-abcdefghijklmn"
+        self.assertNotIn(token, engine.redact(f"key {token}"))
+
+        self.write_privacy(
+            {
+                "level": "personal",
+                "literals": ["张三", "项目代号北辰"],
+                "patterns": [
+                    {"pattern": r"ORD-\d{6}", "replacement": "[订单]"},
+                    r"TB-\d{3}",
+                    {"pattern": "(", "replacement": "bad"},
+                ],
+            }
+        )
+        text = (
+            "张三 alice@example.com 13800138000 110105199001021234 "
+            f"项目代号北辰 ORD-123456 TB-789 {token}"
+        )
+        out = engine.redact(text)
+        for secret in (
+            "张三",
+            "alice@example.com",
+            "13800138000",
+            "110105199001021234",
+            "项目代号北辰",
+            "ORD-123456",
+            "TB-789",
+            token,
+        ):
+            self.assertNotIn(secret, out)
+        self.assertIn("[订单]", out)
+
+        self.write_privacy({"level": "unknown", "literals": ["张三"], "patterns": []})
+        fallback = engine.redact("张三 alice@example.com")
+        self.assertNotIn("张三", fallback)
+        self.assertIn("alice@example.com", fallback)
+
+    def test_privacy_config_applies_to_manual_show(self):
+        self.write_privacy(
+            {
+                "level": "personal",
+                "literals": ["机密暗号"],
+                "patterns": [{"pattern": r"ORD-\d+", "replacement": "[订单]"}],
+            }
+        )
+        engine.write_manual(
+            self.project_a / "brief.md", "机密暗号 13800138000 ORD-9988"
+        )
+        code, out, _err = run_main(
+            ["manual", "--project", "甲项目", "--show", "--redacted", "--json"]
+        )
+        self.assertEqual(code, engine.EXIT_OK)
+        shown = json.loads(out)["manual"]
+        self.assertNotIn("机密暗号", shown)
+        self.assertNotIn("13800138000", shown)
+        self.assertNotIn("ORD-9988", shown)
+        self.assertIn("[订单]", shown)
+
+
+class ManualPathSanitizeTest(CoreApiBase):
+    def test_manual_show_sanitizes_paths_by_default_with_local_opt_in(self):
+        engine.write_manual(
+            self.project_a / "brief.md",
+            f"看 {self.alpha / 'src' / 'main.py'}，外部 "
+            f"{self.root / 'other' / 'notes.md'}，命令 /mem status，"
+            "链接 https://example.com/a/b.py",
+        )
+        code, out, _err = run_main(
+            ["manual", "--project", "甲项目", "--show", "--redacted", "--json"]
+        )
+        self.assertEqual(code, engine.EXIT_OK)
+        shown = json.loads(out)["manual"]
+        self.assertIn("src/main.py", shown)
+        self.assertIn("<外部>/notes.md", shown)
+        self.assertNotIn(str(self.alpha), shown)
+        self.assertNotIn(str(self.root), shown)
+        self.assertIn("/mem status", shown)
+        self.assertIn("https://example.com/a/b.py", shown)
+
+        code, out, _err = run_main(
+            [
+                "manual",
+                "--project",
+                "甲项目",
+                "--show",
+                "--json",
+                "--local-paths",
+            ]
+        )
+        self.assertEqual(code, engine.EXIT_OK)
+        local = json.loads(out)["manual"]
+        self.assertIn(str(self.alpha / "src" / "main.py"), local)
+
+
+
+
+
 if __name__ == "__main__":
     unittest.main()

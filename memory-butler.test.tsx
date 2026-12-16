@@ -3750,3 +3750,28 @@ test('manual JSON skip and error replies do not refresh or toast', async ($, on)
   expect(failed?.text).toContain('找不到项目')
   expect(toasts).toEqual([])
 })
+
+test('a plain snapshot is cached and invalidated by refresh and engine commands', async ($, on) => {
+  session(on, CWD, SID)
+  serve(on, {})
+  const calls: string[][] = []
+  processScript(on, calls, argv =>
+    argv.includes('snapshot') ? { stdout: ENGINE_SNAPSHOT_READY } : {},
+  )
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+
+  const snapshotCalls = () => calls.filter(argv => argv.includes('snapshot')).length
+  await start($)
+  expect(snapshotCalls()).toBe(1)
+
+  await $.command.run({ command: 'mem' })
+  expect(snapshotCalls()).toBe(1)
+
+  await $.command.run({ command: 'mem', args: 'refresh' })
+  expect(snapshotCalls()).toBe(2)
+
+  await $.command.run({ command: 'mem', args: 'list' })
+  await $.command.run({ command: 'mem' })
+  expect(snapshotCalls()).toBe(3)
+})

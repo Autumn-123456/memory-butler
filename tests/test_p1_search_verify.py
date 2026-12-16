@@ -750,5 +750,101 @@ class VerifyP1Test(unittest.TestCase):
         )
 
 
+    @unittest.skipUnless(git_available(), "git is not installed")
+    def test_verify_json_sanitizes_paths_by_default_with_local_opt_in(self):
+        project, repo = self.make_verify_project()
+        init_git_repo(repo, "main")
+        engine.rebuild_project(project)
+
+        def run(extra):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = engine.main(
+                    [
+                        "verify",
+                        "--project",
+                        "核对项目",
+                        "--cwd",
+                        str(repo),
+                        "--session",
+                        self.sid,
+                        "--json",
+                        "--no-write",
+                        "--quiet",
+                        *extra,
+                    ]
+                )
+            self.assertEqual(code, engine.EXIT_OK, out.getvalue())
+            return json.loads(out.getvalue())["verification"]
+
+        clean = run([])
+        text = json.dumps(clean, ensure_ascii=False)
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn(str(repo), text)
+        self.assertTrue(clean["workspaces"])
+        self.assertTrue(
+            all(not Path(item["path"]).is_absolute() for item in clean["workspaces"])
+        )
+        for key in clean.get("file_baseline") or {}:
+            self.assertFalse(Path(key).is_absolute(), key)
+        for key in ("files_missing", "files_changed"):
+            for item in clean.get(key) or []:
+                self.assertFalse(Path(item).is_absolute(), item)
+
+        raw = run(["--local-paths"])
+        self.assertIn(str(repo), [item["path"] for item in raw["workspaces"]])
+        self.assertTrue(
+            any(Path(item["path"]).is_absolute() for item in raw["workspaces"])
+        )
+
+    def test_verify_budget_shared_across_git_commands_and_workspaces(self):
+        ws1 = self.root / "budget-a"
+        ws2 = self.root / "budget-b"
+        ws1.mkdir()
+        ws2.mkdir()
+        calls = []
+        clock = {"now": 100.0}
+        orig_run = engine._run_git
+        orig_mono = engine.time.monotonic
+        orig_select = engine.select_verify_workspaces
+
+        def fake_mono():
+            return clock["now"]
+
+        def fake_run(workspace, args, timeout=2.0):
+            calls.append((args, timeout))
+            clock["now"] += 1.3
+            if args and args[0] == "rev-parse":
+                return "true", ""
+            return "# branch.head main\n# branch.oid abcdef1\n", ""
+
+        engine.time.monotonic = fake_mono
+        engine._run_git = fake_run
+        engine.select_verify_workspaces = lambda *a, **k: [
+            {"path": str(ws1), "source": "test"},
+            {"path": str(ws2), "source": "test"},
+        ]
+        try:
+            record = engine.build_verification(
+                self.root,
+                {},
+                {"verification": {}},
+                [],
+                timeout=1.5,
+                total_timeout=2.5,
+            )
+        finally:
+            engine._run_git = orig_run
+            engine.time.monotonic = orig_mono
+            engine.select_verify_workspaces = orig_select
+        self.assertEqual(len(calls), 2)
+        self.assertLess(calls[1][1], 1.0)
+        self.assertTrue(record["workspaces"][0]["is_git"])
+        self.assertFalse(record["workspaces"][1]["is_git"])
+        self.assertEqual(record["workspaces"][1]["git_error"], "核对超时")
+        self.assertEqual(record["status"], "stale")
+
+
+
 if __name__ == "__main__":
     unittest.main()

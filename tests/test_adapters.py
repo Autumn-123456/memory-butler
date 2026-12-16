@@ -365,6 +365,32 @@ class CliAdapterTest(AdapterFixture):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["command"], "verify")
         self.assertEqual(state_path.read_bytes(), before)
+        verification = payload.get("verification") or {}
+        self.assertTrue(verification.get("workspaces"))
+        for ws in verification.get("workspaces") or []:
+            self.assertFalse(Path(ws.get("path", "")).is_absolute(), ws)
+        for key in verification.get("file_baseline") or {}:
+            self.assertFalse(Path(key).is_absolute(), key)
+        raw = self.cli_json(
+            [
+                "verify",
+                "--project",
+                "测试项目",
+                "--cwd",
+                str(self.workspace),
+                "--json",
+                "--local-paths",
+                "--data-dir",
+                str(self.data),
+            ]
+        )
+        self.assertTrue(raw["ok"])
+        self.assertTrue(
+            any(
+                Path(ws.get("path", "")).is_absolute()
+                for ws in (raw.get("verification") or {}).get("workspaces") or []
+            )
+        )
 
     def test_capture_requires_yes_and_reports_unchanged(self):
         refused = self.cli_json(
@@ -1058,6 +1084,57 @@ class McpServerTest(AdapterFixture):
         text = json.dumps(payload, ensure_ascii=False)
         self.assertNotIn(str(self.workspace), text)
         self.assertNotIn(str(self.root), text)
+
+    def test_manual_show_tool_sanitizes_paths_and_uses_privacy_config(self):
+        brief = self.project / "brief.md"
+        manual_text = (
+            f"张三 13800138000 ORD-123456 看 {self.workspace / 'src' / 'main.py'}"
+            f" 和 {self.root / 'outside' / 'note.md'}"
+        )
+        brief.write_text(
+            "# 测试项目\n\n<!-- MANUAL:BEGIN -->\n"
+            + manual_text
+            + "\n<!-- MANUAL:END -->\n",
+            encoding="utf-8",
+        )
+        write_json(
+            self.data / "config.json",
+            {
+                "version": 2,
+                "privacy": {
+                    "level": "personal",
+                    "literals": ["张三"],
+                    "patterns": [
+                        {"pattern": r"ORD-\d+", "replacement": "[订单]"}
+                    ],
+                },
+            },
+        )
+        session = self.open_session()
+        self.initialize(session)
+        result = session.call(2, "memory_manual_show", {"project": "测试项目"})
+        self.assertFalse(result["isError"])
+        payload = tool_payload(result)
+        shown = payload["manual"]
+        self.assertNotIn("张三", shown)
+        self.assertNotIn("13800138000", shown)
+        self.assertNotIn("ORD-123456", shown)
+        self.assertIn("[订单]", shown)
+        self.assertIn("src/main.py", shown)
+        self.assertIn("<外部>/note.md", shown)
+        text = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn(str(self.workspace), text)
+        self.assertNotIn(str(self.root), text)
+
+        raw = session.call(
+            3, "memory_manual_show", {"project": "测试项目", "redacted": False}
+        )
+        self.assertFalse(raw["isError"])
+        raw_text = json.dumps(tool_payload(raw), ensure_ascii=False)
+        self.assertIn("张三", raw_text)
+        self.assertNotIn(str(self.workspace), raw_text)
+        self.assertIn("<外部>/note.md", raw_text)
+
 
     def test_module_helpers(self):
         payload = {

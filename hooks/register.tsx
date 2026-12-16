@@ -107,6 +107,7 @@ const VERIFY_TIMEOUT_MS = 6_000
 const RESOLVE_TIMEOUT_MS = 1_500
 const HANDOFF_TIMEOUT_MS = 2_000
 const SNAPSHOT_TIMEOUT_MS = 2_000
+const SNAPSHOT_CACHE_TTL_MS = 5_000
 const PROMPT_CORE_LIMIT = 6_000
 
 const EMPTY_SNAPSHOT: Snapshot = {
@@ -123,6 +124,17 @@ const EMPTY_SNAPSHOT: Snapshot = {
   search: null,
   warning: '',
   error: '',
+}
+
+// Cache a successful no-keyword Core snapshot for a short window. Session
+// start, status and pane redraws then share one Python call; mutations,
+// explicit refresh, and a 5 s TTL keep the view from going stale. Local
+// fallback snapshots (old engine/missing Python) are never cached.
+type SnapshotCacheEntry = { key: string; at: number; snapshot: Snapshot }
+let snapshotCache: SnapshotCacheEntry | null = null
+
+function invalidateSnapshotCache(): void {
+  snapshotCache = null
 }
 
 // Bump this tag whenever Snapshot's shape changes: it declines values a
@@ -1105,11 +1117,30 @@ async function loadSnapshot(
     snapshot.currentSessionId = ''
   }
 
+  const cacheKey = `${MEMORY_ROOT}\0${snapshot.currentSessionId}\0${snapshot.cwd}`
+  const cached =
+    !keyword &&
+    snapshotCache &&
+    snapshotCache.key === cacheKey &&
+    Date.now() - snapshotCache.at < SNAPSHOT_CACHE_TTL_MS
+      ? snapshotCache.snapshot
+      : null
+  if (cached) {
+    return {
+      ...cached,
+      loadedAt: snapshot.loadedAt,
+      cwd: snapshot.cwd,
+      currentSessionId: snapshot.currentSessionId,
+    }
+  }
   // The engine's read-only snapshot is the primary source for a plain load;
   // a search still uses the local index/search path below.
   if (!keyword) {
     const fromEngine = await snapshotFromCore($, snapshot)
-    if (fromEngine) return fromEngine
+    if (fromEngine) {
+      snapshotCache = { key: cacheKey, at: Date.now(), snapshot: fromEngine }
+      return fromEngine
+    }
   }
 
   const index = await loadIndex($)
@@ -1510,6 +1541,7 @@ async function runEngine(
   timeoutMs: number,
   stdin = '',
 ): Promise<CaptureOutcome> {
+  invalidateSnapshotCache()
   await ensureMemoryRoot($)
   const python = await resolvePython($)
   if (!python) {
@@ -1770,6 +1802,7 @@ async function verifyProjectState(
   sessionId: string,
   cwd: string,
 ): Promise<SnapshotVerification | null> {
+  invalidateSnapshotCache()
   const reply = await callCore(
     engineRunner($),
     verifyArgs({ project: entry.summary.name, sessionId, cwd }),
@@ -2014,6 +2047,7 @@ function quoteArg(value: string): string {
 }
 
 async function refreshPane($: EngineInterface): Promise<void> {
+  invalidateSnapshotCache()
   try {
     const snapshot = await loadSnapshot($)
     await publish($, snapshot)
@@ -2027,6 +2061,7 @@ async function refreshPane($: EngineInterface): Promise<void> {
  * can adopt a project on its own; the panel should stop saying "未接进" then.
  */
 async function refreshOpenPane($: EngineInterface): Promise<void> {
+  invalidateSnapshotCache()
   try {
     const snapshot = await loadSnapshot($)
     await update($, snapshotAtom, () => snapshot)
@@ -2043,6 +2078,7 @@ async function runStatus($: EngineInterface): Promise<{ text: string }> {
 }
 
 async function runRefresh($: EngineInterface): Promise<{ text: string }> {
+  invalidateSnapshotCache()
   const snapshot = await loadSnapshot($)
   const { opened } = await publish($, snapshot)
   const projectText = snapshot.project

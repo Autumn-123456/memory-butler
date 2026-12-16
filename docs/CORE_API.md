@@ -1,4 +1,4 @@
-# Memory Butler Core API（1.1.1）
+# Memory Butler Core API（1.1.2）
 
 记忆引擎 `scripts/memory_engine.py` 的稳定 JSON 接口契约，供插件以及
 CLI / MCP / 其他 Agent 适配器共用。1.0.0 抽出了核心 JSON 契约；1.1.0 增加
@@ -409,7 +409,9 @@ transcript，不取锁。
 在 0.9.2 的形状上追加信封字段并补齐跳过分支：
 
 参数：`--project <名称>`（必填）、`--cwd <dir>`、`--session <id>`、
-`--workspace <dir>`、`--timeout <秒>`（单条 git 命令超时，默认 2）、`--json`、
+`--workspace <dir>`、`--timeout <秒>`（单条 git 命令超时，默认 2）、
+`--total-timeout <秒>`（总预算，默认至少 2.5 或单命令超时 × 1.25）、
+`--local-paths`（保留 verification 里的本机绝对路径；默认脱敏）、`--json`、
 `--quiet`、`--no-write`。
 
 响应（成功，`exit 0`）：
@@ -430,10 +432,13 @@ transcript，不取锁。
 }
 ```
 
-- `verification` 是 `state.json` 的原始记录；`workspaces`、`files_*`、
-  `file_baseline` 含本机绝对路径，属于 **local-only** 字段；对外展示请只用
-  `status`/`label`/`summary`/`reasons`/`checked_at` 以及可选 `git_dirty`/
-  `head_changed`（`snapshot`、`render-handoff`、MCP `memory_verify` 已裁剪本机明细）。
+- `verification` 对应 `state.json` 的记录；`--json` 输出默认脱敏：`workspaces[].path`
+  转为工作目录名，`files_missing`/`files_changed`/`file_baseline` 里的路径相对化到
+  项目工作目录（目录外 `<外部>/<文件名>`），`summary`/`reasons` 等文本里的绝对路径
+  也会替换；只有显式加 `--local-paths` 才返回本机绝对路径（local-only）。本机
+  `state.json` 仍保存原始绝对路径供后续核对。MCP `memory_verify` 还会额外剔除
+  `workspaces`/`files_*`/`file_baseline` 明细字段，只保留 `status`/`label`/`summary`/
+  `reasons`/`checked_at` 及可选 `git_dirty`/`head_changed`。
 - `git_dirty`（任一 git 工作区有未提交改动/未跟踪文件）和 `head_changed`（当前 HEAD
   与该工作区上一次核对记录的 `workspaces[].git_head` 不同；首次无记录不算变化）
   是结构化检查信号，**不改变三态 `status`**：工作区脏或 HEAD 变化只作为提示出现在
@@ -444,12 +449,14 @@ transcript，不取锁。
   记为 `status:"stale"`（待核对），仍然是 `ok:true`、退出 0；非 git 目录不报错。
   进入 `stale` 时 `summary` 也会附上工作区有未提交改动/HEAD 变化提示。
 - 非 git 核对（模拟/损坏/无工作目录）结果可能是 `"unverifiable"`（无法验证）。
-- 写模式（默认，未加 `--no-write`）取捕获锁（等待最多 3 秒），在锁内复验项目仍
+- 写模式（默认，未加 `--no-write`）取捕获锁（等待最多 1.5 秒），在锁内复验项目仍
   存在且未改名后写 `state.json` 并重生成 `handoff.md`；**不重写 `brief.md`**。
 - 跳过（锁忙 / 项目被删除 / 改名）：`ok:false`、`skipped:true`、`reason` +
   `error_code`、退出 2；缺项目/缺 state/异常：`ok:false`、退出 1。
-- 预算：git 单命令 2 秒、总预算 4 秒；写模式另有最多 3 秒锁等待，最坏耗时可能
-  超过插件当前 6 秒适配器超时（已知限制，见 §10）。
+- 预算：默认总预算 `max(2.5, --timeout × 1.25)` 秒，关键文件哈希、git 命令和多个
+  工作区共用同一个截止时间（`git_snapshot` 内按剩余预算递减，不再每条命令各算一次）；
+  `--total-timeout` 可显式覆盖。写模式另取捕获锁等待最多 1.5 秒；默认配置最坏耗时
+  低于插件 6 秒适配器超时（放宽超时参数时见 §10）。
 
 ### 5.7 `capture`
 
@@ -505,7 +512,8 @@ transcript，不取锁。
 
 参数：`--project <名称>`（必填）；互斥动作 `--show`（默认）、`--set [文本]`、
 `--append [文本]`、`--clear`；`--text-stdin`（从 stdin 读正文，只能与 `--set`/
-`--append` 搭配，且不显式传文本）；`--redacted`（输出前对 `manual` 脱敏）；
+`--append` 搭配，且不显式传文本）；`--redacted`（输出前按 `redact()` 的隐私配置
+脱敏）；`--local-paths`（show 时保留本机绝对路径；默认相对化）；
 `--json`。`--set/--append` 的值可写成 `--set=文本` 或 `--set 文本`。
 找不到项目/歧义：`not_found` / `ambiguous`，退出 1。
 
@@ -521,8 +529,11 @@ show 响应（`exit 0`，只读）：
 }
 ```
 
-- `manual` 默认返回原文（本地编辑需要，**local_only/raw**）；给外部或非本机用途
-  时请加 `--redacted`（`redacted:true`，凭据替换为 `[REDACTED]`）。
+- show 的 `manual` 默认返回未做文字脱敏的原文（本地编辑需要），但默认会把绝对路径
+  相对化到项目工作目录（目录外 `<外部>/<文件名>`）；`--local-paths` 才保留本机
+  绝对路径（local-only）。`--redacted` 按 `redact()` 的隐私配置脱敏（默认凭据；
+  `privacy.level:"personal"` 追加邮箱/手机/身份证；叠加 `literals`/`patterns`）。
+  写响应的 `manual` 同样默认清洗路径；`redacted` 字段只反映是否做了文字脱敏。
 - `is_default:true` 表示当前为空或仍是内置默认占位提示。
 - 写响应（set/append/clear，`exit 0`）：结构相同，`changed:true`，`manual` 为新值。
 
@@ -598,18 +609,25 @@ handoff，不会把警告写进 JSON stdout。
 - private 语义：不出现在索引/搜索/面板自动匹配；`capture` 仍可更新其档案；
   显式按完整名称操作（`snapshot --include-hidden`、`verify`、`render-handoff`、
   `manual`）仍可解析。
-- 脱敏：`redact()` 覆盖 `sk-/pk-/rk-`、`ghp_`、`github_pat_`、`AKIA`、`xox`、
-  `Bearer`、`KEY=value`、中文密码/令牌、PEM 私钥等；入库、搜索索引、注入正文
-  （`render-handoff`）和插件注入层二次脱敏都执行；**不匿名化**用户名、邮箱、电话、
-  姓名或业务数据。
+- 脱敏：`redact()` 默认覆盖 `sk-/pk-/rk-`、`ghp_`、`github_pat_`、`AKIA`、`xox`、
+  `Bearer`、`KEY=value`、中文密码/令牌、PEM 私钥等，并在入库、搜索索引、注入正文
+  （`render-handoff`）、`manual --redacted` 等路径执行。数据目录 `config.json`
+  的可选 `privacy` 字段可分级扩展：
+  `{"level":"credentials|personal","literals":["敏感词"],"patterns":[{"pattern":"ORD-\d+","replacement":"[订单]"}]}`。
+  `level` 默认 `credentials`；`personal` 追加邮箱、手机号、中国身份证号。`literals`
+  按字面量替换为 `[REDACTED]`；`patterns` 接受正则字符串或 `{pattern, replacement}`
+  对象（默认 `[REDACTED]`；非法正则忽略）。自定义规则在所有级别叠加；配置只影响
+  之后捕获或经过 `redact()` 的输出，旧档案不会自动回溯清洗（需重新捕获/重建索引）。
+  插件本地兜底脱敏仍只同步内置凭据规则。
 - 路径暴露面：Core 只读导出默认做路径相对化——`snapshot`（`project.state` 的
   `files[].path` 及任务文本字段）、`search`（命中 `text`）和 `render-handoff`
   （正文）都会把绝对路径按项目工作目录转为相对路径，工作目录外输出
-  `<外部>/<文件名>`；加 `--local-paths` 才返回本机绝对路径（local-only，插件面板
-  为复制完整路径会显式使用）。`status`/`resolve`/`manual` 的 `path` 均为相对路径；
-  `verify` 的 `verification` 原始记录和 `manual show` 原文仍含本机内容
-  （local-only）；`state.json` 本机文件仍保存 `transcript`/`workspace` 与原始文件
-  路径（原有本机数据格式，未变）。`snapshot`/`render-handoff` 不返回数据目录绝对
+  `<外部>/<文件名>`；`manual --show` 正文也默认如此；加 `--local-paths` 才返回
+  本机绝对路径（local-only，插件面板为复制完整路径会显式使用 `snapshot --local-paths`）。
+  `status`/`resolve`/`manual` 的 `path` 均为相对路径；`verify --json` 的
+  `verification` 也默认把 `workspaces`/`files_*`/`file_baseline` 路径相对化
+  （`--local-paths` 才保留本机路径，local-only）；本机 `state.json` 仍保存原始路径与
+  `transcript`/`workspace` 明细（原有本机数据格式，未变）。`snapshot`/`render-handoff` 不返回数据目录绝对
   路径、`workspace`/`cwd`/`transcript` 明细。
 - 不修改原始 transcript，不删除 `backups/` 之外的数据。
 
@@ -634,7 +652,7 @@ handoff，不会把警告写进 JSON stdout。
 | `render-handoff` | 2 s | 注入正文；失败回退本地读取 `handoff.md`/`brief.md`/`state.json` |
 | `snapshot` | 2 s | 面板主加载（无搜索关键词时）优先调用；失败/超时回退本地读文件 |
 | `search` | 4 s | 失败回退本地搜索；主动 `/mem search` 同样走该路径 |
-| `verify` | 6 s | 含单条 git 2 s、总 4 s；写模式锁等待 3 s 可能超时（降级见 §10） |
+| `verify` | 6 s | 默认总预算 2.5 s（单条 git 2 s、可随 `--timeout` ×1.25 放大）；写模式锁等待 1.5 s |
 | `capture` | 10 s | 自动捕获事件；session.end 仅 800 ms 预算时可能来不及（既有行为） |
 | `manual`（插件） | 20 s | `/mem manual` 走 `manual --json`，正文经 `stdin` 传入 |
 | 其他 session ops | 20 s | move/remove/restore/init/rename/archive/alias/setdir/forget 等文本命令 |
@@ -691,21 +709,24 @@ Python 不可用/超时/非法 JSON/输出截断/`api_version` 不兼容时必�
 已知限制：
 
 - 仅 7 组核心接口有 JSON；其余命令仍是中文文本 CLI。
-- `verify` 写模式最坏耗时（4 s git 预算 + 3 s 锁等待 + 文件哈希）可能超过插件
-  6 s 超时，超时后插件按未核对处理并等待下次触发。
+- `verify` 默认总预算 2.5 s（含关键文件哈希与 git 命令，可随 `--timeout` 放大或
+  用 `--total-timeout` 指定）+ 写锁等待最多 1.5 s，默认低于插件 6 s 超时；手动
+  放宽预算时仍可能超过插件超时，超时后按未核对处理并等待下次触发。
 - `search --no-sync` 仍可能创建空的 `memory.db`；严格只读请用 `search --readonly`
   或 `snapshot`。
 - `snapshot` 不返回搜索结果（请单独调 `search`），且多文件读取非事务一致。
-- `verify --json` 的 `verification` 含本机绝对路径（local-only）；跨机/展示请用
-  `snapshot`/`render-handoff` 的裁剪字段，或只取 `status/label/summary/reasons`。
-  MCP `memory_verify` 已自动剔除这些字段。
+- `verify --json` 默认脱敏路径，但本机 `state.json` 的 `verification` 仍保存原始
+  绝对路径（核对/哈希基线需要，local-only）；本地调试需要本机路径时显式加
+  `--local-paths`，跨机/展示不要带该选项。MCP `memory_verify` 仍额外剔除路径明细。
 - 提示词匹配的 `start/end/length` 用 Unicode 码点计数；对 BMP 字符（项目名、
   汉字、拉丁字母、数字）与 JS UTF-16 计数一致，含非 BMP 字符（emoji 等）时定位
   偏移可能不同，但项目名/关键词本身不受影响。
 - JSON 模式参数错误退出 `1`；文本模式 argparse 参数错误仍退出 `2`（旧行为）。
 - 1.1.0 仍不提供跨 Agent 通用协议 `MEMORY_PROTOCOL.md`（后续步骤）。
-- 无缓存：面板每次无关键词加载都会启动一次 Python `snapshot`（约 0.16 s 于真实
-  数据）；解释器探测在最坏情况（无 Python）可能拖慢会话启动，之后本进程缓存失败。
+- 插件对成功的无关键词 Core `snapshot` 缓存 5 秒（按数据目录 + 会话 + 工作目录），
+  `/mem refresh`、引擎命令、捕获、核对和面板刷新立即清缓存；本地回退快照不缓存，
+  外部直接改数据文件最多延迟 5 秒。解释器探测在最坏情况（无 Python）可能拖慢会话
+  启动，之后本进程缓存失败。
 - 面板带搜索关键词的加载仍是本地索引路径；`/mem list`、`doctor` 等中文文本命令
   未迁移到 JSON；`status --json` 未在插件 UI 使用。
 - MCP 适配器只实现 legacy 协议（不支持 2026-07-28 modern `server/discover`），
@@ -713,18 +734,20 @@ Python 不可用/超时/非法 JSON/输出截断/`api_version` 不兼容时必�
 
 ## 11. 测试
 
-- Python：`python -B -m unittest discover -s tests -q` → 185 项通过，其中
+- Python：`python -B -m unittest discover -s tests -q` → 191 项通过，其中
   `tests/test_core_api.py` 26 项覆盖 `resolve`/`snapshot`/`status`/
   `render-handoff`/`capture`/`manual`/`search`/`verify` 信封、退出码、
   stdout 纯净、锁忙、跳过原因、只读零写入、隐私裁剪与提示词匹配规则；
   `tests/test_adapters.py` 14 项覆盖 CLI 与 MCP 适配器（含 `--readonly` 严格只读、
   `verify` 默认不写、`--yes`/`confirm` 门禁、`--stdin` 长文本、协议错误与 stdout 纯净）。
-- 插件：`claude plugin test .` → 104 项通过，覆盖 CoreClient 解码/参数构造、
+- 插件：`claude plugin test .` → 105 项通过，覆盖 CoreClient 解码/参数构造、
   `resolve`/`render-handoff` 驱动注入、`snapshot` 驱动面板（含降级与 `--local-paths`）、
   `capture --json`、`manual --json` + stdin、`api_version` 不兼容回退本地。
-- 路径脱敏与 verify 语义回归：`tests/test_core_api.py` 覆盖 `sanitize_export_path` /
-  `sanitize_export_text`、snapshot/search/render-handoff 默认脱敏与 `--local-paths`；
+- 路径脱敏、隐私配置与 verify 预算回归：`tests/test_core_api.py` 覆盖
+  `sanitize_export_path`/`sanitize_export_text`、snapshot/search/render-handoff/
+  manual show 默认路径脱敏与 `--local-paths`、`privacy` 等级/字面量/正则；
   `tests/test_p1_search_verify.py` 覆盖上次 HEAD 对比、dirty 在 verified/stale 的
-  可见性；`tests/test_adapters.py` 覆盖 MCP snapshot 路径脱敏与 verify 字段投影。
+  可见性以及 verify 跨 git 命令/工作区的共享超时预算；`tests/test_adapters.py`
+  覆盖 MCP snapshot/manual_show 路径脱敏、隐私配置与 verify 字段投影。
 - 发布前检查：`claude plugin validate . --profile directory` 通过；在临时数据副本上
   运行只读 API 并核对文件哈希/mtime 不变。

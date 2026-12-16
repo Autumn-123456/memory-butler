@@ -132,6 +132,9 @@ def build_parser() -> CliParser:
     p_verify.add_argument("--workspace", default="", help="显式指定要核对的工作目录")
     p_verify.add_argument("--timeout", type=float, default=2.0, help="单条 git 命令超时秒数")
     p_verify.add_argument(
+        "--local-paths", action="store_true", help="保留 verification 里的本机绝对路径（默认脱敏）"
+    )
+    p_verify.add_argument(
         "--write", action="store_true", help="写回 state.json 与 handoff.md（默认不写）"
     )
     _add_json(p_verify)
@@ -161,6 +164,9 @@ def build_parser() -> CliParser:
         "--stdin", dest="use_stdin", action="store_true", help="从 stdin 读取 --set/--append 正文"
     )
     p_manual.add_argument("--redacted", action="store_true", help="输出前脱敏")
+    p_manual.add_argument(
+        "--local-paths", action="store_true", help="show 时保留本机绝对路径（默认对外脱敏）"
+    )
     p_manual.add_argument("--yes", action="store_true", help="确认写入 brief.md")
     _add_json(p_manual)
 
@@ -276,6 +282,8 @@ def _engine_args(
             out += ["--session", args.session]
         if args.workspace:
             out += ["--workspace", args.workspace]
+        if args.local_paths:
+            out += ["--local-paths"]
         out += ["--no-write"] if not args.write else []
         out += json_flag
         return out, None, 0
@@ -316,6 +324,8 @@ def _engine_args(
             out.append("--text-stdin")
         if args.redacted:
             out.append("--redacted")
+        if args.local_paths:
+            out.append("--local-paths")
         out += json_flag
         return out, stdin_value, 0
     return None, None, 1

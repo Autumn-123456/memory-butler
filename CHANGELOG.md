@@ -1,6 +1,62 @@
-# 更新说明（0.9.0 → 1.1.1）
+# 更新说明（0.9.0 → 1.1.2）
 
-本文面向从公开发布版 **0.9.0** 升级到 **1.1.1** 的用户，说明这一版实际新增和改变了什么，以及可以直接使用的场景示例。数据文件格式保持 `VERSION=2` 兼容，已有 `projects/`、`index.json`、`links.json` 可直接使用，不需要迁移。
+本文面向从公开发布版 **0.9.0** 升级到 **1.1.2** 的用户，说明这一版实际新增和改变了什么，以及可以直接使用的场景示例。数据文件格式保持 `VERSION=2` 兼容，已有 `projects/`、`index.json`、`links.json` 可直接使用，不需要迁移。
+
+## 1.1.2 补丁（在 1.1.1 基础上）
+
+### 分级脱敏配置（`config.json` → `privacy`）
+
+- `privacy.level`：默认 `credentials`（沿用内置密钥/令牌/密码/私钥规则）；设为 `personal` 时追加邮箱、手机号、中国身份证号脱敏。
+- `privacy.literals`：字面量列表（如姓名、内部项目代号），一律替换为 `[REDACTED]`。
+- `privacy.patterns`：正则字符串或 `{"pattern": "...", "replacement": "..."}` 对象；默认替换为 `[REDACTED]`，非法正则会被忽略。
+- 自定义规则在所有级别都叠加；统一走引擎 `redact()`，覆盖捕获入库、搜索索引、`render-handoff`、`manual --redacted` 等路径。旧档案不会自动回溯清洗，可重新捕获或重建搜索索引。插件本地兜底仍只同步内置凭据规则。
+
+### 手写备注路径清洗
+
+- `manual --show` 与 MCP `memory_manual_show` 默认把正文里的绝对路径相对化到项目工作目录，目录外输出 `<外部>/<文件名>`；新增 `manual --local-paths`（CLI/引擎本地选项）保留本机路径。
+- MCP `memory_manual_show` 即使显式 `redacted:false` 也只关闭文字脱敏，路径仍会清洗；`memory_manual_write` 返回的 `manual` 同样默认清洗路径。
+
+### `verify --json` 输出路径脱敏
+
+- `verify --json` 默认把 `verification` 里的 `workspaces[].path` 转为工作目录名，`files_missing`/`files_changed`/`file_baseline` 路径相对化到项目工作目录（目录外 `<外部>/<文件名>`），文本里的绝对路径也会替换。
+- 本机 `state.json` 仍保存原始绝对路径供核对/哈希基线；只有显式 `--local-paths`（引擎与 CLI 适配器）才让 JSON 输出本机路径；MCP `memory_verify` 继续额外剔除路径明细字段。
+
+### `verify` 超时预算收紧
+
+- 关键文件哈希、单条 git 命令和多个工作区共用同一总预算：默认至少 2.5 秒，或随 `--timeout` 按 1.25 倍放大；新增引擎/CLI 可用 `--total-timeout` 显式指定。
+- git 单命令不再各自吃满超时：`git_snapshot` 内部按剩余预算递减；写模式锁等待默认 1.5 秒（捕获锁仍是 3 秒）。默认配置最坏耗时低于插件 6 秒超时。
+
+### 无关键词快照缓存
+
+- 插件对成功的无关键词 Core `snapshot` 结果缓存 5 秒（按数据目录 + 会话 + 工作目录区分），`/mem status`、面板重复加载不再每次启动 Python。
+- `/mem refresh`、任意引擎命令、自动/手动捕获、注入前核对和面板刷新都会立即清缓存；本地回退快照不缓存；外部直接改数据文件最多延迟 5 秒。
+
+### 场景示例
+
+**场景 A：给内部项目加一条“绝不能外发”的规则**
+
+在数据目录 `config.json` 的 `privacy` 里写入 `{"level": "personal", "literals": ["张三", "内部项目代号"], "patterns": [{"pattern": "ORD-\\d{6}", "replacement": "[订单]"}]}`。之后捕获的会话、搜索索引、注入卡片和 `manual --show --redacted` 会把“张三”和订单号替换掉，邮箱/手机号/身份证号也会脱敏；旧档案可重新捕获或重建索引后再外发。
+
+**场景 B：通过 MCP 查看手写备注不再带出本机路径**
+
+手写备注里写着 `D:\\work\\demo\\src\\main.py` 和 `C:\\Users\\Alice\\notes.md`。MCP 客户端调用 `memory_manual_show` 时看到 `src/main.py` 和 `<外部>/notes.md`；即使客户端显式传 `redacted:false` 也不会拿到本机绝对路径。需要本机原路径时只在本地命令行用 `manual --show --local-paths`。
+
+**场景 C：大仓库核对不会再拖到插件超时**
+
+`/mem verify` 的 git 命令、关键文件哈希和多个工作区共享总预算，默认总耗时最多约 2.5 秒；写回 `state.json` 的锁等待从 3 秒降到 1.5 秒。正常情况下远低于插件 6 秒超时，超时也会按“未核对”降级而不是卡住注入。
+
+**场景 D：面板刷新不再反复启动 Python**
+
+打开面板后几分钟内多次执行 `/mem status` 或重绘面板，成功的无关键词快照会在 5 秒窗口内复用；点“刷新”或执行 `/mem refresh`、`/mem capture` 等命令会立即清缓存并重新读取，不会看到旧数据。
+
+**场景 E：把 verify 结果贴到 Issue 里不会带出本机路径**
+
+在本机运行 `memory_engine.py verify --project 示例项目 --cwd "D:\\work\\demo" --json`，把输出发给别人排查时，`verification.workspaces[].path` 是 `demo` 或 `<外部>/...`，`file_baseline` 的键也是 `src/main.py` 这类相对路径，而不是 `D:\\work\\demo\\src\\main.py`。只有在本机调试需要完整路径时才加 `--local-paths`。
+
+### 兼容性与测试
+
+- 数据文件格式仍为 `VERSION=2`，旧档案直接可用；`config.json` 不写 `privacy` 时行为与 1.1.1 相同。
+- Python 测试 191 项、插件测试 105 项通过；README、`docs/CORE_API.md`、`docs/CLI.md`、`docs/MCP.md` 已同步。
 
 ## 1.1.1 补丁（在 1.1.0 基础上）
 
@@ -185,7 +241,7 @@ python -B scripts/memory_cli.py verify --project 示例项目 --cwd "D:\work\dem
 - 单独运行引擎/CLI/MCP 且没有指定数据目录时：`MEMORY_BUTLER_DATA_DIR` > `CLAUDE_PLUGIN_DATA` > `~/.claude/memory-butler`；CLI 可用 `--data-dir`，MCP 建议显式设 `MEMORY_BUTLER_DATA_DIR`。
 - `plugin.json` 的 `userConfig.dataDir` 说明同步更新。
 - 公开仓库内所有默认配置、测试夹具、文档示例都使用通用占位值（示例项目、`D:\work\demo`、`D:\memory-butler-data` 等），不包含个人路径或个人项目名；`DEFAULT_CONFIG.mergeRules` 默认改为空列表。
-- 隐私说明更新：`memory.db` 是本地派生搜索索引（脱敏、跳过 private/archived、可删可重建）；`verify` 只读运行本地 git 与文件哈希，核对明细写入本机 `state.json`；`snapshot` / `search` / `render-handoff` 默认把绝对路径相对化（目录外为 `<外部>/<文件名>`），CLI 需加 `--local-paths` 才保留本机路径，MCP 三个只读工具默认脱敏；`verify --json` 的原始工作区/关键文件记录仅 local-only，MCP 的 `memory_verify` 会剔除路径明细；默认脱敏仍只覆盖凭据，不匿名化邮箱、电话、身份证、姓名、路径（显式 `--local-paths` 或 `verify` 原始输出时）或业务数据。
+- 隐私说明更新：`memory.db` 是本地派生搜索索引（脱敏、跳过 private/archived、可删可重建）；`verify` 只读运行本地 git 与文件哈希，核对明细写入本机 `state.json`；`snapshot` / `search` / `render-handoff` 默认把绝对路径相对化（目录外为 `<外部>/<文件名>`），CLI 需加 `--local-paths` 才保留本机路径，MCP 三个只读工具默认脱敏；`verify --json` 的原始工作区/关键文件记录仅 local-only，MCP 的 `memory_verify` 会剔除路径明细；`manual --show` 与 MCP `memory_manual_show` 默认清洗绝对路径（CLI `--local-paths` 才保留）；默认脱敏仍只覆盖凭据，不匿名化邮箱、电话、身份证、姓名、路径（显式 `--local-paths` 或 `verify` 原始输出时）或业务数据，可在 `config.json` 的 `privacy` 中开启 `personal` 等级或自定义 `literals`/`patterns`。
 - 旧的“宿主 `$.state` 保存面板快照”描述已移除：当前版本只用宿主 `$.store` 记住引导是否已读，不保存项目内容。
 
 ## 6. 升级与验证
@@ -193,4 +249,4 @@ python -B scripts/memory_cli.py verify --project 示例项目 --cwd "D:\work\dem
 - 升级插件后需要重启 Claude Code（或重新加载窗口）。
 - 数据格式仍为 `VERSION=2`，旧档案直接可用；`memory.db` 首次搜索/同步时自动创建或重建。
 - CLI/MCP 适配器不自动加入 PATH、不自动注册到 Claude Code；需要时按 `docs/CLI.md` / `docs/MCP.md` 手动配置。
-- 测试：`memory-butler.test.tsx` 104 项通过；`tests/` 下 Python 185 项通过；`claude plugin validate . --profile directory` 通过。
+- 测试：`memory-butler.test.tsx` 105 项通过；`tests/` 下 Python 191 项通过；`claude plugin validate . --profile directory` 通过。

@@ -82,7 +82,8 @@ SEARCH_DEFAULT_LIMIT = 60
 SEARCH_MAX_QUERY_CHARS = 128
 VERIFY_SCHEMA = 1
 VERIFY_GIT_TIMEOUT = 2.0
-VERIFY_TOTAL_TIMEOUT = 4.0
+VERIFY_TOTAL_TIMEOUT = 2.5
+VERIFY_LOCK_WAIT = 1.5
 VERIFY_MAX_FILES = 8
 VERIFY_HASH_MAX_BYTES = 2_000_000
 CANDIDATE_DECISION_RE = re.compile(
@@ -148,6 +149,11 @@ DEFAULT_MANUAL = (
 DEFAULT_CONFIG = {
     "version": VERSION,
     "mergeRules": [],
+    "privacy": {
+        "level": "credentials",
+        "literals": [],
+        "patterns": [],
+    },
 }
 
 SECRET_PATTERNS = [
@@ -185,6 +191,87 @@ SECRET_PATTERNS = [
         "[REDACTED]",
     ),
 ]
+
+# Optional personal-information presets, enabled with privacy.level="personal".
+# They are opt-in because project notes legitimately contain example emails or
+# numbers; custom literals/patterns are always applied on top of the level.
+PII_PATTERNS = [
+    (
+        re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+(?![\w-])"),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[REDACTED]"),
+    (
+        re.compile(
+            r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}"
+            r"(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
+        ),
+        "[REDACTED]",
+    ),
+]
+_REDACT_RULES_CACHE: dict = {"key": None, "rules": None}
+
+
+def _compile_privacy_rules() -> tuple:
+    config = load_config()
+    privacy = config.get("privacy") if isinstance(config, dict) else {}
+    if not isinstance(privacy, dict):
+        privacy = {}
+    level = str(privacy.get("level") or "credentials").strip().lower()
+    if level not in ("credentials", "personal"):
+        level = "credentials"
+    rules: list[tuple[re.Pattern, object]] = list(SECRET_PATTERNS)
+    if level == "personal":
+        rules.extend(PII_PATTERNS)
+    literals = privacy.get("literals")
+    if isinstance(literals, list):
+        clean = sorted(
+            {
+                str(item)
+                for item in literals
+                if isinstance(item, (str, int, float)) and str(item)
+            },
+            key=len,
+            reverse=True,
+        )
+        for literal in clean:
+            rules.append((re.compile(re.escape(literal)), "[REDACTED]"))
+    patterns = privacy.get("patterns")
+    if isinstance(patterns, list):
+        for item in patterns:
+            if isinstance(item, str):
+                pattern, replacement = item, "[REDACTED]"
+            elif isinstance(item, dict):
+                pattern = item.get("pattern") or item.get("regex")
+                replacement = item.get("replacement", "[REDACTED]")
+            else:
+                continue
+            if not isinstance(pattern, str) or not pattern:
+                continue
+            if not isinstance(replacement, str):
+                replacement = "[REDACTED]"
+            try:
+                compiled = re.compile(pattern)
+            except re.error:
+                continue
+            rules.append((compiled, replacement))
+    return tuple(rules)
+
+
+def _redaction_rules() -> tuple:
+    path = DATA_DIR / "config.json"
+    try:
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        key = (str(path), None, None)
+    if _REDACT_RULES_CACHE["key"] == key and _REDACT_RULES_CACHE["rules"] is not None:
+        return _REDACT_RULES_CACHE["rules"]
+    rules = _compile_privacy_rules()
+    _REDACT_RULES_CACHE["key"] = key
+    _REDACT_RULES_CACHE["rules"] = rules
+    return rules
+
 
 # Compact summaries often carry the harness's own resume instructions. They are
 # meant for the model that wrote the summary, not for the next project session.
@@ -243,7 +330,7 @@ INTERESTING = (
 def redact(text: str) -> str:
     if not text:
         return ""
-    for pattern, repl in SECRET_PATTERNS:
+    for pattern, repl in _redaction_rules():
         text = pattern.sub(repl, text)
     return text
 
@@ -357,6 +444,42 @@ def _sanitize_export_value(value, workspace_roots):
             for key, item in value.items()
         }
     return value
+
+
+def _sanitize_verification_export(record, workspace_roots=None) -> dict:
+    """Deep-copy a verification record with local absolute paths relativized."""
+    if not isinstance(record, dict):
+        return record
+    roots = list(workspace_roots or [])
+    out = json.loads(json.dumps(record))
+    workspaces = out.get("workspaces")
+    if isinstance(workspaces, list):
+        for item in workspaces:
+            if isinstance(item, dict) and isinstance(item.get("path"), str):
+                item["path"] = sanitize_export_path(item["path"], roots)
+    for key in ("files_missing", "files_changed"):
+        values = out.get(key)
+        if isinstance(values, list):
+            out[key] = [
+                sanitize_export_path(value, roots)
+                if isinstance(value, str)
+                else value
+                for value in values
+            ]
+    baseline = out.get("file_baseline")
+    if isinstance(baseline, dict):
+        cleaned_baseline: dict = {}
+        for key, value in baseline.items():
+            safe_key = sanitize_export_path(str(key), roots)
+            if safe_key in cleaned_baseline:
+                base = safe_key
+                index = 2
+                while f"{base}#{index}" in cleaned_baseline:
+                    index += 1
+                safe_key = f"{base}#{index}"
+            cleaned_baseline[safe_key] = value
+        out["file_baseline"] = cleaned_baseline
+    return _sanitize_export_value(out, roots)
 
 
 def _project_workspace_roots(doc, state=None) -> list[str]:
@@ -2626,7 +2749,15 @@ def git_snapshot(workspace: str, timeout: float = VERIFY_GIT_TIMEOUT) -> dict:
         info["git_error"] = "工作目录不存在"
         info["git_state"] = "error"
         return info
-    inside, err = _run_git(workspace, ["rev-parse", "--is-inside-work-tree"], timeout)
+    deadline = time.monotonic() + max(0.05, timeout)
+
+    def run_git(args: list[str]):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            return None, "git 命令超时"
+        return _run_git(workspace, args, remaining)
+
+    inside, err = run_git(["rev-parse", "--is-inside-work-tree"])
     if inside is None:
         if "not a git repository" in (err or "").lower():
             return info
@@ -2636,11 +2767,7 @@ def git_snapshot(workspace: str, timeout: float = VERIFY_GIT_TIMEOUT) -> dict:
     if inside.strip().lower() != "true":
         return info
     info["is_git"] = True
-    status, err = _run_git(
-        workspace,
-        ["status", "--porcelain=v2", "--branch", "--untracked-files=normal"],
-        timeout,
-    )
+    status, err = run_git(["status", "--porcelain=v2", "--branch", "--untracked-files=normal"])
     if status is None:
         info["git_error"] = err or "git status 失败"
         info["git_state"] = "error"
@@ -2845,6 +2972,7 @@ def build_verification(
     timeout: float = VERIFY_GIT_TIMEOUT,
     total_timeout: float = VERIFY_TOTAL_TIMEOUT,
 ) -> dict:
+    deadline = time.monotonic() + max(0.1, total_timeout)
     workspaces = select_verify_workspaces(
         doc, sessions, cwd=cwd, override=override, session_id=session_id
     )
@@ -2870,7 +2998,6 @@ def build_verification(
     git_seen = False
     git_failed = False
     branch_mismatch = False
-    deadline = time.monotonic() + max(0.1, total_timeout)
     for ws in workspaces:
         remaining = deadline - time.monotonic()
         if remaining <= 0.05:
@@ -3035,6 +3162,8 @@ def verify_project(
     json_mode: bool = False,
     no_write: bool = False,
     timeout: float = VERIFY_GIT_TIMEOUT,
+    total_timeout: float | None = None,
+    local_paths: bool = False,
 ) -> int:
     def emit_error(
         message: str,
@@ -3069,6 +3198,8 @@ def verify_project(
             f"项目「{name}」缺少 state.json。", error_code="missing_state"
         )
     sessions = load_project_sessions(project_dir)
+    if total_timeout is None:
+        total_timeout = max(VERIFY_TOTAL_TIMEOUT, timeout * 1.25)
     try:
         record = build_verification(
             project_dir,
@@ -3079,12 +3210,13 @@ def verify_project(
             override=workspace,
             session_id=session_id,
             timeout=timeout,
+            total_timeout=total_timeout,
         )
     except Exception as exc:
         return emit_error(f"核对现场失败：{exc}")
 
     if not no_write:
-        lock = acquire_capture_lock()
+        lock = acquire_capture_lock(VERIFY_LOCK_WAIT)
         if lock is None:
             if json_mode:
                 emit_core(
@@ -3167,6 +3299,13 @@ def verify_project(
         finally:
             release_capture_lock(lock)
 
+    export_record = (
+        record
+        if local_paths
+        else _sanitize_verification_export(
+            record, _project_workspace_roots(doc, state)
+        )
+    )
     if json_mode:
         emit_core(
             core_ok(
@@ -3175,7 +3314,7 @@ def verify_project(
                 status=record.get("status", ""),
                 label=record.get("label", ""),
                 summary=record.get("summary", ""),
-                verification=record,
+                verification=export_record,
             )
         )
     elif not quiet:
@@ -4958,7 +5097,7 @@ def resolve_project_info(
     return result
 
 
-def acquire_capture_lock() -> tuple[Path, object] | None:
+def acquire_capture_lock(wait: float = 3.0) -> tuple[Path, object] | None:
     """One capture at a time across sessions and processes; skip if busy.
 
     The reservation itself is an OS byte-range lock, not a bare lock file: if a
@@ -4967,7 +5106,7 @@ def acquire_capture_lock() -> tuple[Path, object] | None:
     """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     lock = DATA_DIR / CAPTURE_LOCK_NAME
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + max(0.1, wait)
     while True:
         try:
             handle = lock.open("a+b")
@@ -6502,6 +6641,7 @@ def set_project_manual(
     record: bool = True,
     json_mode: bool = False,
     redacted: bool = False,
+    sanitize_paths: bool = True,
 ) -> int:
     """Show or edit the hand-written MANUAL block in a project's brief.md.
 
@@ -6573,13 +6713,21 @@ def set_project_manual(
         resolved = found[1]
         current = read_manual(project_dir / "brief.md")
         is_default = not current or current.strip() == DEFAULT_MANUAL.strip()
+        shown = redact(current) if redacted else current
+        if sanitize_paths and shown:
+            state_raw = load_json(project_dir / "state.json")
+            roots = _project_workspace_roots(
+                _doc if isinstance(_doc, dict) else {},
+                state_raw if isinstance(state_raw, dict) else None,
+            )
+            shown = sanitize_export_text(shown, roots)
         if json_mode:
             emit_core(
                 core_ok(
                     "manual",
                     project=resolved,
                     action="show",
-                    manual=redact(current) if redacted else current,
+                    manual=shown,
                     is_default=is_default,
                     redacted=bool(redacted),
                     changed=False,
@@ -6592,7 +6740,7 @@ def set_project_manual(
         if is_default:
             print("  （暂无手写内容，档案里显示默认提示）")
         else:
-            print(current)
+            print(shown)
         print(f"  文件：{project_dir / 'brief.md'}")
         return EXIT_OK
 
@@ -6700,12 +6848,21 @@ def set_project_manual(
             },
         )
     if json_mode:
+        shown_manual = redact(new_manual) if redacted else new_manual
+        if sanitize_paths and shown_manual and resolved_dir is not None:
+            state_raw = load_json(resolved_dir / "state.json")
+            doc_raw = load_json(resolved_dir / "project.json")
+            roots = _project_workspace_roots(
+                doc_raw if isinstance(doc_raw, dict) else {},
+                state_raw if isinstance(state_raw, dict) else None,
+            )
+            shown_manual = sanitize_export_text(shown_manual, roots)
         emit_core(
             core_ok(
                 "manual",
                 project=resolved,
                 action=action,
-                manual=redact(new_manual) if redacted else new_manual,
+                manual=shown_manual,
                 is_default=(
                     not new_manual
                     or new_manual.strip() == DEFAULT_MANUAL.strip()
@@ -8904,6 +9061,7 @@ def manual_cmd(args) -> int:
         text or "",
         json_mode=args.json,
         redacted=args.redacted,
+        sanitize_paths=not bool(getattr(args, "local_paths", False)),
     )
 
 
@@ -9053,6 +9211,17 @@ def main(argv: list[str] | None = None) -> int:
     p_verify.add_argument(
         "--timeout", type=float, default=VERIFY_GIT_TIMEOUT, help="单条 git 命令超时秒数"
     )
+    p_verify.add_argument(
+        "--total-timeout",
+        type=float,
+        default=None,
+        help="核对总预算秒数（默认至少 2.5，或单命令超时的 1.25 倍）",
+    )
+    p_verify.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="保留 verification 里的本机绝对路径（默认对外脱敏）",
+    )
     p_verify.add_argument("--json", action="store_true", help="输出 JSON")
     p_verify.add_argument("--quiet", action="store_true", help="不打印摘要")
     p_verify.add_argument(
@@ -9068,6 +9237,8 @@ def main(argv: list[str] | None = None) -> int:
             a.json,
             a.no_write,
             a.timeout,
+            a.total_timeout,
+            a.local_paths,
         )
     )
 
@@ -9157,6 +9328,11 @@ def main(argv: list[str] | None = None) -> int:
         "--text-stdin", action="store_true", help="从 stdin 读取 --set/--append 的正文"
     )
     p_manual.add_argument("--redacted", action="store_true", help="show 时脱敏输出")
+    p_manual.add_argument(
+        "--local-paths",
+        action="store_true",
+        help="show 时保留本机绝对路径（默认对外脱敏为相对路径）",
+    )
     p_manual.add_argument("--json", action="store_true", help="输出 Core JSON")
     p_manual.set_defaults(func=lambda a: manual_cmd(a))
 

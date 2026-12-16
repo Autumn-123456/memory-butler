@@ -1,4 +1,4 @@
-# Memory Butler MCP 适配器（1.1.1）
+# Memory Butler MCP 适配器（1.1.2）
 
 `scripts/memory_mcp.py` 是一个本地、纯 Python 标准库实现的 MCP stdio 服务器：
 把记忆引擎的 Core JSON 接口暴露成一组工具，让支持 MCP 的 Agent/客户端也能读取
@@ -69,7 +69,7 @@
 | `memory_resolve` | `session_id?`, `cwd?`, `prompt?`, `mode?=panel\|capture` | 解析项目归属；至少给 session_id/cwd/prompt 之一；prompt 走 stdin |
 | `memory_search` | `query*`, `project?`, `limit?=60(1-200)` | **严格只读**：只查已有 `memory.db`，不创建/同步/重建；命中文本里的绝对路径默认相对化；索引不存在时返回空命中 + `warnings`，可先用 CLI `search --rebuild` 建索引 |
 | `memory_render_handoff` | `project*`, `limit?=8000(1-8000)`, `source?=auto\|handoff\|brief\|state` | 生成凭据脱敏、绝对路径相对化的接续正文 JSON |
-| `memory_manual_show` | `project*`, `redacted?=true` | 查看手写区；默认脱敏，只有显式 `redacted:false` 才返回原文（local-only） |
+| `memory_manual_show` | `project*`, `redacted?=true` | 查看手写区；默认按隐私配置脱敏，并把绝对路径相对化（目录外 `<外部>/<文件名>`）；显式 `redacted:false` 只关闭文字脱敏，路径仍清洗 |
 | `memory_verify` | `project*`, `cwd?`, `session_id?`, `workspace?`, `timeout?=2(0.1-30)` | 只读核对（强制 `--no-write`）；返回前剔除 `verification` 里的 `workspaces/files_checked/files_missing/files_changed/file_baseline` 本机路径明细，保留可选 `git_dirty`/`head_changed` |
 
 所有只读工具 annotations：`{"readOnlyHint":true,"destructiveHint":false,
@@ -119,8 +119,10 @@ search 12 秒，verify 15 秒，manual_write/capture 25 秒；超时返回 `isEr
 - 不返回数据目录绝对路径；`memory_snapshot`、`memory_search`、
   `memory_render_handoff` 默认把绝对路径相对化（`<外部>/<文件名>`）；
   `memory_verify` 返回已裁剪字段并保留 `git_dirty`/`head_changed` 信号；
-  `memory_manual_show` 默认凭据脱敏（手写内容里的绝对路径仍可能保留，按需用
-  `redacted=false` 之外的本地工具处理）；`memory_search` 命中文本来自已脱敏档案。
+  `memory_manual_show` 默认按 `config.json` 的 `privacy` 配置脱敏（默认凭据，
+  `level:"personal"` 追加邮箱/手机/身份证，可叠加 `literals`/`patterns`），并把
+  绝对路径相对化（`redacted:false` 也不返回本机路径）；`memory_manual_write` 返回的
+  `manual` 同样默认清洗路径；`memory_search` 命中文本来自已脱敏档案。
 
 ## 已知限制
 
@@ -130,7 +132,7 @@ search 12 秒，verify 15 秒，manual_write/capture 25 秒；超时返回 `isEr
   索引。MCP 不提供同步/重建索引的写工具。
 - 工具结果只有 `content` 文本 JSON，不含 `structuredContent`，兼容旧客户端。
 - 写入工具需要服务器启动时环境变量 `MEMORY_BUTLER_MCP_WRITE=1`；不是逐调用开关。
-- 1.1.0 不自动注册到 Claude Code；需要手动配置。
+- 1.1.2 仍不自动注册到 Claude Code；需要手动配置。
 
 ## 测试
 

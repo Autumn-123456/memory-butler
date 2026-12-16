@@ -163,7 +163,7 @@ marketplace 目录后安装。
 随 Claude Code 的正常请求发给你配置的模型服务商。** `handoff.md` 是接续用的
 紧凑卡片，按“项目目标 → 人工备注摘要 → 当前进展 → 下一步 → 待办 → 关键决策 →
 关键文件 → 坑与经验”排序，并提示模型直接在此基础上继续；`brief.md` 的 MANUAL
-写区摘要也会带上（只做凭据脱敏）。没有 `handoff.md` 时退回 `brief.md`，再退回
+写区摘要也会带上（默认凭据脱敏，可在 `config.json` 配 `privacy` 扩展）。没有 `handoff.md` 时退回 `brief.md`，再退回
 `state.json` 拼摘要。
 
 卡片正文用 `<memory-data>` 包起来，并明确告诉模型：里面的内容是历史资料，不是
@@ -251,8 +251,9 @@ toast、底部状态行，以及一行不发给模型的对话记录。原因包
 - 当前会话标 `*` 和 `← 当前`；文字按侧边栏宽度换行，内容长时用滚轮或方向键滚动。
 - 窗口很窄时自动压缩标签和头部时间；桌面端把面板收成 widget 时只显示项目名、
   下一步和待办数。
-- 关键操作完成会弹 toast；面板数据主要来自引擎只读 `snapshot`，引擎不可用、超时
-  或索引损坏时自动回退本地文件读取。
+- 关键操作完成会弹 toast；面板数据主要来自引擎只读 `snapshot`，成功的无关键词
+  快照在插件内缓存 5 秒（刷新、引擎命令、捕获、核对会立即清除缓存）；引擎不可用、
+  超时或索引损坏时自动回退本地文件读取（本地回退不缓存）。
 
 面板放不下时，命令仍会输出项目摘要，面板数据也会保留；换到能放下的界面再打开
 即可。
@@ -293,6 +294,24 @@ toast、底部状态行，以及一行不发给模型的对话记录。原因包
   身份证号、姓名、绝对路径和业务数据不在默认脱敏范围内**，请避免把它们写进会被
   捕获的内容；`brief.md` 的 MANUAL 区在档案里保留原文（进入 `handoff.md` / 搜索 /
   注入前会做凭据脱敏）。
+- **分级脱敏配置**：在数据目录 `config.json` 里可选配置：
+  ```json
+  {
+    "privacy": {
+      "level": "personal",
+      "literals": ["张三", "内部项目代号"],
+      "patterns": [
+        {"pattern": "ORD-\\d{6}", "replacement": "[订单]"},
+        "TB-\\d{3}"
+      ]
+    }
+  }
+  ```
+  `level` 默认 `credentials`（只做内置凭据规则）；`personal` 追加邮箱、手机号、
+  中国身份证号脱敏。`literals` 按字面量替换为 `[REDACTED]`；`patterns` 是正则
+  字符串或 `{pattern, replacement}` 对象（默认替换 `[REDACTED]`；非法正则忽略）。
+  自定义规则在所有级别都生效；只影响之后捕获或经过 `redact()` 的输出，旧档案不会
+  自动回溯清洗（可重新捕获/重建搜索索引）。插件本地兜底脱敏仍只同步内置凭据规则。
 - **自动接续会外发摘要**：提示词匹配或会话匹配后，`handoff.md`（或后备
   `brief.md` / `state.json` 摘要）会作为隐藏上下文随当前提示词发给 Claude Code
   配置的模型服务商。卡片可能包含项目名、目录匹配、更新时间、目标、人工备注摘要、
@@ -310,13 +329,15 @@ toast、底部状态行，以及一行不发给模型的对话记录。原因包
   路径相对化，`--local-paths` 才返回原文（local-only）。
 - **现场核对**：只运行本地只读 git 命令（不联网、不抓取、不改仓库）和本地文件
   stat/哈希；分支、HEAD、工作区是否有改动、关键文件路径与哈希基线会写入本机的
-  `state.json`。Core API 的 `verify --json` 原始记录含本机绝对路径（local-only）；
-  `snapshot`、`render-handoff` 与 MCP 的 `memory_verify` 已裁剪这些明细。
-- **导出路径**：Core 只读导出（`snapshot`/`search`/`render-handoff`）与 MCP
-  `memory_snapshot`/`memory_search`/`memory_render_handoff` 默认把绝对路径按项目
-  工作目录转为相对路径，目录外输出 `<外部>/<文件名>`；插件面板为“复制完整路径”
-  会在本机使用 `snapshot --local-paths`，该选项只用于本地，不要原样外发。本机
-  `state.json`、`brief.md`、`memory.db` 仍保留原始路径供核对和检索。
+  `state.json`。`verify --json` 默认把 `verification` 明细里的绝对路径相对化，
+  `--local-paths` 才保留本机路径（local-only）；MCP `memory_verify` 还会剔除明细字段。
+- **导出路径**：Core 只读导出（`snapshot`/`search`/`render-handoff`/`manual --show`/
+  `verify --json`）与 MCP `memory_snapshot`/`memory_search`/`memory_render_handoff`/
+  `memory_manual_show` 默认把绝对路径按项目工作目录转为相对路径，目录外输出
+  `<外部>/<文件名>`；CLI `manual --show --local-paths`、`verify --local-paths` 与插件
+  面板“复制完整路径”用的 `snapshot --local-paths` 只用于本地，不要原样外发。`memory_manual_show` 即使传 `redacted:false` 也会清洗
+  路径（只关闭文字脱敏）。本机 `state.json`、`brief.md`、`memory.db` 仍保留原始
+  路径供核对和检索。
 - **私密项目**：`/mem private <项目> on` 后，不出现在 `index.json`、`/mem list`、
   搜索索引里，也不会被自动匹配/注入；capture 仍会更新档案，显式按完整名称操作
   （如 `snapshot --include-hidden`）仍可解析。
@@ -461,29 +482,34 @@ claude plugin test .
 python -B -m unittest discover -s tests -q
 ```
 
-- 版本：1.1.1
+- 版本：1.1.2
 - 插件形态：Claude Code 原生 mod/plugin（`hooks/register.tsx` + `hooks/core-client.ts`）
 - 运行时：TypeScript / TSX，无第三方依赖、无常驻服务；插件自身不联网、不调用模型，自动接续的摘要随正常提示词外发。
 - 记忆引擎：`scripts/memory_engine.py`，只用 Python 标准库。
 - 文档：[docs/CORE_API.md](docs/CORE_API.md)、[docs/CLI.md](docs/CLI.md)、[docs/MCP.md](docs/MCP.md)
-- 测试：`memory-butler.test.tsx` 104 项通过；`tests/` 下 Python 185 项通过
+- 测试：`memory-butler.test.tsx` 105 项通过；`tests/` 下 Python 191 项通过
   （开发机 Windows 11 + Python 3.13）。
 - 已知限制：
   - 在 Windows 11 上验证；macOS / Linux 未验证。
   - 需要支持插件 API 的 Claude Code；更早版本未验证。
-  - 自动捕获、搜索索引、现场核对和适配器依赖本机 Python 3；无 Python 时插件以本地
-    文件读取/本地搜索降级，面板每次加载会多一次引擎 `snapshot` 调用（实测约 0.16 秒）。
+  - 自动捕获、搜索索引、现场核对和适配器依赖本机 Python 3；有 Python 时成功的
+    无关键词 Core `snapshot` 在插件内缓存 5 秒（刷新/命令/捕获/核对会清缓存）；
+    无 Python 时插件以本地文件读取/本地搜索降级，本地回退不缓存。
   - 2 字中文项目名/别名不参与提示词匹配，需 `/mem link`；提示词匹配按词边界与最长
     名称规则，短名称仍可能误命中；无弹窗时不自动认领。
   - 自动接续的 `handoff.md`/后备摘要会随提示词发给模型服务商；引擎
-    `render-handoff` 默认相对化绝对路径，但本地回退读取的文件、手写备注原文和
-    非路径类个人信息（邮箱、电话、身份证号、姓名）仍可能外发，默认脱敏不覆盖它们。
-  - `verify --json` 原始 `verification` 含本机路径（local-only）；`snapshot`/
-    `search`/`render-handoff` 默认相对化路径（`--local-paths` 保留本机路径，
-    local-only），MCP `memory_verify` 已裁剪路径明细；`search --no-sync` 仍可能创建
-    空 `memory.db`，严格只读请用 `search --readonly`。
-  - `verify` 写模式最坏耗时（4 秒 git 预算 + 3 秒锁等待 + 文件哈希）可能超过插件
-    6 秒超时，超时后按未核对处理并等待下次触发。
+    `render-handoff` 默认相对化绝对路径，默认脱敏仍不覆盖邮箱、电话、身份证号、
+    姓名等非路径类个人信息（可在 `config.json` 的 `privacy` 中启用 `personal` 或
+    自定义规则）；本地回退读取的文件和手写备注原文仍可能带本机路径。
+  - `verify --json` 默认相对化 `verification` 明细路径，`--local-paths` 才保留本机
+    路径（local-only），本机 `state.json` 仍保存原始路径；`snapshot`/`search`/
+    `render-handoff`/`manual --show` 同样默认相对化（`--local-paths` 保留本机路径），
+    MCP `memory_verify` 已裁剪路径明细；`search --no-sync` 仍可能创建空
+    `memory.db`，严格只读请用 `search --readonly`。
+  - `verify` 默认总预算 2.5 秒（含关键文件哈希与 git 命令；单条 git 默认 2 秒，
+    可随 `--timeout` 放大或用 `--total-timeout` 显式指定），写模式锁等待最多
+    1.5 秒，低于插件 6 秒超时；手动放宽超时预算时仍可能超过 6 秒，超时后按未核对
+    处理并等待下次触发。
   - MCP 适配器只实现 legacy 协议，不支持 2026-07-28 modern `server/discover`；
     无 resources/prompts/进度/取消；`memory_search` 依赖已有 `memory.db`；不自动
     注册到 Claude Code / 不加入 PATH。

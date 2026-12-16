@@ -1,4 +1,4 @@
-# Memory Butler CLI 适配器（1.1.1）
+# Memory Butler CLI 适配器（1.1.2）
 
 `scripts/memory_cli.py` 是对 `scripts/memory_engine.py` Core JSON 接口的薄封装：
 提供稳定命令名、默认安全选项、`--json` 透传和 `--data-dir` 环境隔离。只用 Python
@@ -39,16 +39,18 @@ python -B scripts/memory_cli.py snapshot --project 示例项目 --json
 | `resolve` | `[--session S] [--cwd D] [--prompt T \| --prompt-stdin] [--mode panel\|capture] [--json]` | 只读解析项目归属；至少给 session/cwd/prompt 之一 |
 | `render-handoff` | `--project P [--limit N] [--source auto\|handoff\|brief\|state] [--local-paths] [--json]` | 只读生成注入正文（凭据脱敏 + 路径相对化） |
 | `search` | `--query Q [--project P] [--limit N] [--no-sync] [--rebuild] [--readonly] [--local-paths] [--quiet] [--json]` | `--readonly` 严格只读，不创建/同步/重建 `memory.db`；命中文本默认相对化路径 |
-| `verify` | `--project P [--cwd D] [--session S] [--workspace W] [--timeout 2] [--write] [--json]` | **默认加 `--no-write`**，只核对不写 `state.json`/`handoff.md`；只有显式 `--write` 才写盘 |
+| `verify` | `--project P [--cwd D] [--session S] [--workspace W] [--timeout 2] [--local-paths] [--write] [--json]` | **默认加 `--no-write`**，只核对不写 `state.json`/`handoff.md`；只有显式 `--write` 才写盘；JSON 默认清洗路径，`--local-paths` 保留本机路径 |
 | `capture` | `--session S [--project P] [--cwd D] [--transcript F] [--event E] [--force] --yes [--json]` | 写入项目档案；**没有 `--yes` 直接拒绝**（`confirmation_required`） |
-| `manual` | `--project P (--show \| --set [T] \| --append [T] \| --clear) [--stdin] [--redacted] --yes [--json]` | show 只读；set/append/clear **必须带 `--yes`**；`--stdin` 从标准输入读正文（映射引擎 `--text-stdin`，规避 Windows 命令行长度限制，最多 20000 字） |
+| `manual` | `--project P (--show \| --set [T] \| --append [T] \| --clear) [--stdin] [--redacted] [--local-paths] --yes [--json]` | show 只读；set/append/clear **必须带 `--yes`**；`--stdin` 从标准输入读正文；show 默认清洗绝对路径，`--local-paths` 保留本机路径（local-only） |
 
 说明：
 
 - `manual` 的 `--set`/`--append` 可写 `--set=文本`、`--append 文本`，或省略文本并配合
   `--stdin`：`printf '追加内容' | memory-butler manual --project P --append --stdin --yes --json`。
-- `manual --show` 默认返回手写区原文（本地编辑需要）；给其他程序/展示用途时加
-  `--redacted`（凭据替换为 `[REDACTED]`）。
+- `manual --show` 默认返回手写区原文（本地编辑需要），并把绝对路径相对化到项目
+  工作目录（目录外 `<外部>/<文件名>`）；需要本机原路径加 `--local-paths`（仅本地）。
+  给其他程序/展示用途时加 `--redacted`（按 `config.json` 的 `privacy` 配置脱敏，
+  默认凭据替换为 `[REDACTED]`）。
 - `resolve --prompt-stdin` 从适配器的 stdin 读取提示词后作为引擎 stdin 传入。
 - `search --readonly` 与 `--rebuild` 互斥，同时给会返回 `invalid_args`；`--readonly`
   不写 `memory.db`，索引不存在时返回空命中并在 `warnings` 说明（可先跑一次普通
@@ -93,7 +95,7 @@ printf '示例手写备注' | python -B scripts/memory_cli.py manual \
 ## 安全边界
 
 - 所有写入只发生在数据目录内，命令本身不读 `.env`/私钥，不联网、不调用模型。
-- `verify` 默认只读；`capture`/`manual` 写入必须显式 `--yes`。
+- `verify` 默认只读；默认总预算 2.5 秒（随 `--timeout` ×1.25 放大）、写锁等待 1.5 秒；`verify --json` 默认把 `verification` 里的本机路径相对化，本地调试需要完整路径时加 `--local-paths`（local-only）；`capture`/`manual` 写入必须显式 `--yes`。
 - 唯一的外部读取是 `capture` 对 transcript 的只读解析（`--transcript` 显式指定，或由
   引擎按 `CLAUDE_PROJECTS_DIR` / `CLAUDE_CONFIG_DIR/projects` / `~/.claude/projects`
   查找）。

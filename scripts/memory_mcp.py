@@ -481,7 +481,7 @@ ALL_TOOLS: list[dict] = [
     {
         "name": "memory_manual_show",
         "title": "查看手写备注",
-        "description": "只读：查看项目 brief.md 的 MANUAL 手写区。默认脱敏（redacted=true）；只有显式 redacted=false 才返回原文（local-only）。",
+        "description": "只读：查看项目 brief.md 的 MANUAL 手写区。默认脱敏（redacted=true），并把绝对路径相对化（目录外为 <外部>/<文件名>）；显式 redacted=false 只关闭文字脱敏，路径仍会清洗。",
         "inputSchema": _schema(
             {
                 "project": _string("项目名"),
